@@ -1,0 +1,429 @@
+{
+  "name": "hooshi-ai",
+  "displayName": "Hooshi — هوشی",
+  "description": "دستیار کدنویسی هوشی: چت با Claude، GPT، Gemini و Grok داخل VS Code، با اشتراک هوشی یا کلید API.",
+  "version": "0.1.0",
+  "publisher": "hooshi",
+  "license": "SEE LICENSE IN LICENSE",
+  "icon": "media/icon.png",
+  "homepage": "https://hooshi.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nextpay-ir/hooshi.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Programming Languages",
+    "Machine Learning"
+  ],
+  "keywords": [
+    "hooshi",
+    "هوشی",
+    "ai",
+    "chatgpt",
+    "claude",
+    "gemini",
+    "grok",
+    "copilot",
+    "persian",
+    "فارسی"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "hooshi",
+          "title": "هوشی",
+          "icon": "media/hooshi.svg"
+        }
+      ]
+    },
+    "views": {
+      "hooshi": [
+        {
+          "type": "webview",
+          "id": "hooshi.chat",
+          "name": "چت هوشی",
+          "icon": "media/hooshi.svg",
+          "contextualTitle": "هوشی"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "hooshi.signIn",
+        "title": "ورود با اشتراک هوشی",
+        "category": "Hooshi",
+        "icon": "$(account)"
+      },
+      {
+        "command": "hooshi.useApiKey",
+        "title": "استفاده با کلید API",
+        "category": "Hooshi",
+        "icon": "$(key)"
+      },
+      {
+        "command": "hooshi.signOut",
+        "title": "خروج از حساب",
+        "category": "Hooshi",
+        "icon": "$(sign-out)"
+      },
+      {
+        "command": "hooshi.switchMode",
+        "title": "تغییر روش اتصال (اشتراک / کلید API)",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.selectModel",
+        "title": "انتخاب مدل",
+        "category": "Hooshi",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "hooshi.newChat",
+        "title": "گفتگوی جدید",
+        "category": "Hooshi",
+        "icon": "$(add)"
+      },
+      {
+        "command": "hooshi.showHistory",
+        "title": "تاریخچهٔ گفتگوها",
+        "category": "Hooshi",
+        "icon": "$(history)"
+      },
+      {
+        "command": "hooshi.openChat",
+        "title": "باز کردن چت",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.refreshAccount",
+        "title": "به‌روزرسانی اعتبار و مدل‌ها",
+        "category": "Hooshi",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "hooshi.addFileToChat",
+        "title": "افزودن فایل به گفتگو",
+        "category": "Hooshi",
+        "icon": "$(file-add)"
+      },
+      {
+        "command": "hooshi.addSelectionToChat",
+        "title": "افزودن انتخاب به گفتگو",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.explain",
+        "title": "توضیح کد",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.refactor",
+        "title": "بازنویسی (Refactor)",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.fix",
+        "title": "یافتن و رفع باگ",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.tests",
+        "title": "نوشتن تست",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.docs",
+        "title": "افزودن مستندات و توضیحات",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.optimize",
+        "title": "بهینه‌سازی کد",
+        "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.editWithInstruction",
+        "title": "ویرایش با دستور",
+        "category": "Hooshi",
+        "icon": "$(wand)"
+      },
+      {
+        "command": "hooshi.generateCommitMessage",
+        "title": "تولید پیام کامیت",
+        "category": "Hooshi",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "hooshi.acceptDiff",
+        "title": "پذیرفتن تغییرات",
+        "category": "Hooshi",
+        "icon": "$(check)"
+      },
+      {
+        "command": "hooshi.rejectDiff",
+        "title": "رد تغییرات",
+        "category": "Hooshi",
+        "icon": "$(close)"
+      },
+      {
+        "command": "hooshi.toggleInlineCompletions",
+        "title": "فعال/غیرفعال کردن تکمیل خودکار",
+        "category": "Hooshi"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "hooshi.editor",
+        "label": "هوشی"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "submenu": "hooshi.editor",
+          "group": "1_hooshi@1"
+        }
+      ],
+      "hooshi.editor": [
+        {
+          "command": "hooshi.explain",
+          "group": "1@1"
+        },
+        {
+          "command": "hooshi.refactor",
+          "group": "1@2"
+        },
+        {
+          "command": "hooshi.fix",
+          "group": "1@3"
+        },
+        {
+          "command": "hooshi.tests",
+          "group": "1@4"
+        },
+        {
+          "command": "hooshi.docs",
+          "group": "1@5"
+        },
+        {
+          "command": "hooshi.optimize",
+          "group": "1@6"
+        },
+        {
+          "command": "hooshi.editWithInstruction",
+          "group": "2@1"
+        },
+        {
+          "command": "hooshi.addSelectionToChat",
+          "group": "2@2",
+          "when": "editorHasSelection"
+        }
+      ],
+      "scm/title": [
+        {
+          "command": "hooshi.generateCommitMessage",
+          "group": "navigation",
+          "when": "scmProvider == git"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "hooshi.acceptDiff",
+          "group": "navigation@1",
+          "when": "hooshi.diffActive && isInDiffEditor"
+        },
+        {
+          "command": "hooshi.rejectDiff",
+          "group": "navigation@2",
+          "when": "hooshi.diffActive && isInDiffEditor"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "hooshi.newChat",
+          "group": "navigation@1",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.showHistory",
+          "group": "navigation@2",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.selectModel",
+          "group": "navigation@3",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.refreshAccount",
+          "group": "1_account@1",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.switchMode",
+          "group": "1_account@2",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.signOut",
+          "group": "1_account@3",
+          "when": "view == hooshi.chat"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "hooshi.acceptDiff",
+          "when": "hooshi.diffActive"
+        },
+        {
+          "command": "hooshi.rejectDiff",
+          "when": "hooshi.diffActive"
+        },
+        {
+          "command": "hooshi.addSelectionToChat",
+          "when": "editorHasSelection"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "hooshi.addFileToChat",
+          "group": "hooshi@1",
+          "when": "!explorerResourceIsFolder"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "hooshi.addFileToChat",
+          "group": "hooshi@1"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "hooshi.editWithInstruction",
+        "key": "ctrl+i",
+        "mac": "cmd+i",
+        "when": "editorTextFocus && !editorReadonly"
+      },
+      {
+        "command": "hooshi.openChat",
+        "key": "ctrl+alt+h",
+        "mac": "cmd+alt+h"
+      },
+      {
+        "command": "hooshi.addSelectionToChat",
+        "key": "ctrl+alt+l",
+        "mac": "cmd+alt+l",
+        "when": "editorHasSelection"
+      }
+    ],
+    "configuration": {
+      "title": "Hooshi (هوشی)",
+      "properties": {
+        "hooshi.apiBaseUrl": {
+          "type": "string",
+          "default": "https://api.hooshi.ai",
+          "description": "آدرس API هوشی.",
+          "order": 1
+        },
+        "hooshi.siteUrl": {
+          "type": "string",
+          "default": "https://hooshi.ai",
+          "description": "آدرس وب‌سایت هوشی (ورود، خرید اشتراک و شارژ).",
+          "order": 2
+        },
+        "hooshi.defaultModel": {
+          "type": "string",
+          "default": "anthropic/claude-sonnet-5-5",
+          "description": "مدل پیش‌فرض چت و ویرایش، به شکل provider/model.",
+          "order": 3
+        },
+        "hooshi.temperature": {
+          "type": "number",
+          "default": 0.3,
+          "minimum": 0,
+          "maximum": 2,
+          "description": "خلاقیت پاسخ‌ها (۰ تا ۲).",
+          "order": 4
+        },
+        "hooshi.maxTokens": {
+          "type": "number",
+          "default": 8192,
+          "minimum": 256,
+          "description": "حداکثر طول پاسخ (توکن).",
+          "order": 5
+        },
+        "hooshi.includeActiveFile": {
+          "type": "boolean",
+          "default": true,
+          "description": "فایل باز فعلی (یا متن انتخاب‌شده) به‌طور پیش‌فرض به پیام‌ها پیوست شود.",
+          "order": 6
+        },
+        "hooshi.systemPrompt": {
+          "type": "string",
+          "default": "",
+          "editPresentation": "multilineText",
+          "description": "دستورالعمل اضافه برای مدل (مثلاً سبک کدنویسی تیم شما).",
+          "order": 7
+        },
+        "hooshi.inlineCompletions.enabled": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "تکمیل خودکار کد هنگام تایپ (ghost text). **توجه:** هر پیشنهاد یک درخواست به مدل است و از اعتبار اشتراک یا کیف پول API شما کم می‌کند.",
+          "order": 10
+        },
+        "hooshi.inlineCompletions.model": {
+          "type": "string",
+          "default": "openai/gpt-5.4-nano",
+          "description": "مدل سریع و ارزان برای تکمیل خودکار.",
+          "order": 11
+        },
+        "hooshi.inlineCompletions.debounceMs": {
+          "type": "number",
+          "default": 400,
+          "minimum": 150,
+          "description": "مکث پس از تایپ، پیش از درخواست پیشنهاد (میلی‌ثانیه).",
+          "order": 12
+        },
+        "hooshi.inlineCompletions.maxTokens": {
+          "type": "number",
+          "default": 128,
+          "minimum": 16,
+          "maximum": 1024,
+          "description": "حداکثر طول هر پیشنهاد (توکن).",
+          "order": 13
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs --production",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p webview",
+    "test": "node esbuild.mjs --test && node --test test/unit.test.mjs",
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies",
+    "publish:vsce": "vsce publish --no-dependencies",
+    "publish:ovsx": "ovsx publish --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.28.2",
+    "highlight.js": "^11.12.0",
+    "marked": "^18.4.0",
+    "ovsx": "^1.1.1",
+    "typescript": "^5.9.3"
+  }
+}

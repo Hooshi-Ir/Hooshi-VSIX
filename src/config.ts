@@ -1,0 +1,24 @@
+import * as vscode from "vscode";
+
+const cfg = () => vscode.workspace.getConfiguration("hooshi");
+const trim = (u: string) => u.replace(/\/+$/, "");
+
+export const config = {
+  apiBaseUrl: () => trim(cfg().get<string>("apiBaseUrl") || "https://api.hooshi.ai"),
+  siteUrl: () => trim(cfg().get<string>("siteUrl") || "https://hooshi.ai"),
+  defaultModel: () => cfg().get<string>("defaultModel") || "anthropic/claude-sonnet-5-5",
+  temperature: () => cfg().get<number>("temperature") ?? 0.3,
+  maxTokens: () => cfg().get<number>("maxTokens") ?? 8192,
+  includeActiveFile: () => cfg().get<boolean>("includeActiveFile") ?? true,
+  systemPrompt: () => cfg().get<string>("systemPrompt") || "",
+  inline: {
+    enabled: () => cfg().get<boolean>("inlineCompletions.enabled") ?? false,
+    model: () => cfg().get<string>("inlineCompletions.model") || "openai/gpt-5.4-nano",
+    debounceMs: () => cfg().get<number>("inlineCompletions.debounceMs") ?? 400,
+    maxTokens: () => cfg().get<number>("inlineCompletions.maxTokens") ?? 128,
+  },
+};
+
+export function billingUrl(mode: "subscription" | "apikey"): string {
+  return config.siteUrl() + (mode === "subscription" ? "/app/billing" : "/console/billing");
+}
