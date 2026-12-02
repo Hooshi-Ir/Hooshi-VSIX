@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- لینک مخزن، Issues و مستندات به [Hooshi-Ir/Hooshi-VSIX](https://github.com/Hooshi-Ir/Hooshi-VSIX) و [hooshi.ai/docs/vscode](https://hooshi.ai/docs/vscode) اصلاح شد
+
 ## 0.1.0
 
 - ورود با اشتراک هوشی (تأیید در مرورگر) یا با کلید API
