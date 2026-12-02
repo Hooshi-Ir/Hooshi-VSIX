@@ -4,6 +4,12 @@
 
 دستیار کدنویسی **هوشی** داخل VS Code: با Claude، GPT، Gemini و Grok کد بنویسید، توضیح بگیرید، باگ پیدا کنید و تغییرات را مستقیم در فایل‌ها اعمال کنید. بدون فیلترشکن و با پرداخت تومانی.
 
+## نصب
+
+- **Cursor، Windsurf، VSCodium، Antigravity:** در Extensions عبارت `Hooshi` را جستجو کنید ([Open VSX](https://open-vsx.org/extension/hooshi/hooshi-ai)).
+- **VS Code / نصب دستی:** فایل `.vsix` را از [Releases](https://github.com/Hooshi-Ir/Hooshi-VSIX/releases/latest) بگیرید و با «Install from VSIX…» نصب کنید.
+- مستندات کامل: [hooshi.ai/docs/vscode](https://hooshi.ai/docs/vscode) · گزارش مشکل: [GitHub Issues](https://github.com/Hooshi-Ir/Hooshi-VSIX/issues)
+
 ## اتصال
 
 دو راه برای وصل شدن دارید (از نوار کناری هوشی یا دستور `Hooshi: تغییر روش اتصال`):

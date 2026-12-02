@@ -6,10 +6,13 @@
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
-  "homepage": "https://hooshi.ai",
+  "homepage": "https://hooshi.ai/docs/vscode",
+  "bugs": {
+    "url": "https://github.com/Hooshi-Ir/Hooshi-VSIX/issues"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/nextpay-ir/hooshi.git"
+    "url": "https://github.com/Hooshi-Ir/Hooshi-VSIX.git"
   },
   "engines": {
     "vscode": "^1.90.0"
