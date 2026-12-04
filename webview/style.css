@@ -204,3 +204,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 .models-table th, .models-table td { padding: 3px 4px; border-bottom: 1px solid var(--vscode-panel-border, #8883); text-align: right; }
 .models-table td.model { text-align: left; font-family: var(--vscode-editor-font-family); }
 .section-title.row { margin-bottom: 8px; }
+
+.toolbar .agent-reason { font-size: 11px; opacity: .85; }
+.toolbar .link-btn { background: none; border: 1px solid var(--vscode-button-background); color: var(--vscode-textLink-foreground); border-radius: 6px; padding: 1px 8px; font-size: 11px; cursor: pointer; }
+.toolbar .link-btn:hover { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }

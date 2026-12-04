@@ -399,6 +399,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       case "approve":
         this.approvals.get(m.id)?.settle(m.decision);
         return;
+      case "agentFix":
+        if (m.fix === "openFolder") return void vscode.commands.executeCommand("workbench.action.files.openFolder");
+        if (m.fix === "pickModel") return void vscode.commands.executeCommand("hooshi.selectModel");
+        await vscode.workspace.getConfiguration("hooshi").update("agent.enabled", true, vscode.ConfigurationTarget.Global);
+        return this.pushState();
       case "toggleAutoAccept":
         this.conversation.autoAccept = !this.conversation.autoAccept;
         if (this.conversation.autoAccept) for (const a of [...this.approvals.values()]) if (a.kind === "edit") a.settle("always");
@@ -461,11 +466,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     return (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === "file").map((f) => ({ name: f.name, fsPath: f.uri.fsPath }));
   }
 
-  private agentStatus(): { enabled: boolean; reason?: string } {
-    if (!config.agent.enabled()) return { enabled: false, reason: "حالت عامل در تنظیمات (hooshi.agent.enabled) خاموش است." };
-    if (!this.roots().length) return { enabled: false, reason: "پوشه‌ای باز نیست؛ هوشی فقط فایل‌های پیوست‌شده را می‌بیند." };
+  private agentStatus(): { enabled: boolean; reason?: string; fix?: "openFolder" | "enableAgent" | "pickModel" } {
+    if (!config.agent.enabled()) return { enabled: false, reason: "حالت عامل در تنظیمات خاموش است.", fix: "enableAgent" };
+    if (!this.roots().length) return { enabled: false, reason: "هیچ پوشه‌ای در VS Code باز نیست؛ برای دسترسی هوشی به پروژه، پوشهٔ پروژه را باز کنید.", fix: "openFolder" };
     const info = this.models.currentInfo();
-    if (info && !info.capabilities.includes("tools")) return { enabled: false, reason: `«${info.name}» از ابزارها پشتیبانی نمی‌کند؛ فقط فایل باز و فایل‌های پیوست‌شده ارسال می‌شوند.` };
+    if (info && !info.capabilities.includes("tools")) return { enabled: false, reason: `«${info.name}» از ابزارها پشتیبانی نمی‌کند؛ مدل دیگری انتخاب کنید.`, fix: "pickModel" };
     return { enabled: true };
   }
 

@@ -85,6 +85,8 @@ export interface UiState {
     enabled: boolean;
     /** why tools are off (model without tool support, setting, no folder) */
     reason?: string;
+    /** one-click fix for `reason` */
+    fix?: "openFolder" | "enableAgent" | "pickModel";
     trusted: boolean;
     autoAccept: boolean;
   };
@@ -135,6 +137,7 @@ export type FromWebview =
   | { type: "setEffort"; effort: Effort }
   | { type: "approve"; id: string; decision: "accept" | "reject" | "always" }
   | { type: "toggleAutoAccept" }
+  | { type: "agentFix"; fix: "openFolder" | "enableAgent" | "pickModel" }
   | { type: "compact"; focus?: string }
   | { type: "slash"; name: string; arg: string }
   | { type: "loadUsage"; days?: number }

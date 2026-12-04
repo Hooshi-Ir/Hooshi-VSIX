@@ -604,6 +604,14 @@ function toolbar(s: UiState): HTMLElement {
     }
   } else if (s.agent.reason) {
     bar.append(h("span", { class: "badge off", title: s.agent.reason }, "💬 فقط چت"));
+    // say *why* right there (not only in a tooltip) and offer the one-click fix
+    bar.append(h("span", { class: "agent-reason" }, s.agent.reason));
+    if (s.agent.fix) {
+      const label = { openFolder: "📂 باز کردن پوشهٔ پروژه", enableAgent: "🛠 روشن کردن حالت عامل", pickModel: "تغییر مدل" }[s.agent.fix];
+      const fix = h("button", { class: "link-btn" }, label);
+      fix.onclick = () => send({ type: "agentFix", fix: s.agent.fix! });
+      bar.append(fix);
+    }
   }
   bar.append(h("span", { class: "spacer" }));
   const pct = Math.min(100, Math.round((s.context.used / Math.max(1, s.context.window)) * 100));
