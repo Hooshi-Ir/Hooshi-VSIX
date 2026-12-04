@@ -59,7 +59,20 @@ export interface UiModel {
   providerName: string;
   allowed: boolean;
   hint?: string;
+  contextWindow?: number;
+  tools: boolean;
+  reasoning: boolean;
 }
+
+/** How much the agent may do on its own (Claude-style permission modes). */
+export type PermissionMode = "manual" | "acceptEdits" | "plan" | "auto";
+
+export const PERMISSION_MODES: { id: PermissionMode; label: string; description: string; icon: string }[] = [
+  { id: "manual", label: "دستی", description: "هوشی پیش از هر ویرایش و بیشتر فرمان‌ها از شما اجازه می‌گیرد", icon: "hand" },
+  { id: "acceptEdits", label: "ویرایش خودکار", description: "هوشی فایل‌های پروژه را بدون پرسیدن ویرایش و ایجاد می‌کند", icon: "code" },
+  { id: "plan", label: "طرح", description: "هوشی کد را بررسی می‌کند و پیش از هر تغییری یک طرح ارائه می‌دهد", icon: "plan" },
+  { id: "auto", label: "خودکار", description: "کارهای کم‌خطر را خودش انجام می‌دهد، کارهای پرخطر را متوقف می‌کند و به‌ندرت می‌پرسد", icon: "bolt" },
+];
 
 export interface UiState {
   signedIn: boolean;
@@ -88,8 +101,8 @@ export interface UiState {
     /** one-click fix for `reason` */
     fix?: "openFolder" | "enableAgent" | "pickModel";
     trusted: boolean;
-    autoAccept: boolean;
   };
+  permissionMode: PermissionMode;
   context: { used: number; window: number; level: "ok" | "warn" | "full" };
   /** running credits / cost of this VS Code session */
   session?: string;
@@ -102,6 +115,9 @@ export const SLASH_COMMANDS: { name: string; args?: string; description: string 
   { name: "model", args: "[نام]", description: "انتخاب مدل" },
   { name: "effort", args: "<auto|low|medium|high|xhigh>", description: "میزان فکر کردن مدل" },
   { name: "usage", description: "مصرف و اعتبار" },
+  { name: "mode", args: "<manual|acceptEdits|plan|auto>", description: "حالت کار عامل (دستی، ویرایش خودکار، طرح، خودکار)" },
+  { name: "history", description: "گفتگوهای قبلی این پروژه" },
+  { name: "attach", description: "پیوست فایل از پروژه" },
 ];
 
 export type ToWebview =
@@ -136,7 +152,9 @@ export type FromWebview =
   | { type: "openLink"; href: string }
   | { type: "setEffort"; effort: Effort }
   | { type: "approve"; id: string; decision: "accept" | "reject" | "always" }
-  | { type: "toggleAutoAccept" }
+  | { type: "setPermissionMode"; mode: PermissionMode }
+  | { type: "executePlan"; mode: PermissionMode }
+  | { type: "attachFromDisk" }
   | { type: "agentFix"; fix: "openFolder" | "enableAgent" | "pickModel" }
   | { type: "compact"; focus?: string }
   | { type: "slash"; name: string; arg: string }

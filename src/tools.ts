@@ -39,6 +39,8 @@ export interface ToolHost {
   trusted: boolean;
   signal: AbortSignal;
   allowedCommands: string[];
+  /** permission mode may pre-approve a command (e.g. "auto" runs low-risk ones) */
+  autoApproveCommand?(command: string): boolean;
   /** ask the user (chat buttons); resolves true when allowed */
   approve(req: ApprovalRequest): Promise<boolean>;
   /** show a diff and wait for Accept/Reject (or auto-accept) */
@@ -60,10 +62,11 @@ const fn = (name: ToolName, description: string, properties: Record<string, unkn
   function: { name, description, parameters: { type: "object", properties, required, additionalProperties: false } },
 });
 
+/** `trusted` = workspace trust and not plan mode (write tools are offered only then). */
 export function toolDefinitions(trusted: boolean): ToolDefinition[] {
   const all = [
     fn("list_files", "List files in the workspace (respects .gitignore; node_modules/.git/dist/build are excluded). Use to discover the project structure.", {
-      path: { type: "string", description: "Directory relative to the workspace root (default: root)." },
+      path: { type: "string", description: "Directory relative to the workspace root, e.g. \"src\" (default: the root). Do not prefix the workspace folder's own name." },
       glob: { type: "string", description: "Optional glob filter, e.g. \"**/*.ts\" or \"src/**/*.{js,jsx}\"." },
     }),
     fn("read_file", "Read a text file. Output lines are prefixed with their 1-based line number and a tab (the prefix is not part of the file). Large files are truncated; use start_line/end_line to page.", {
@@ -333,7 +336,7 @@ async function runCommand(host: ToolHost, a: Record<string, unknown>): Promise<{
   const command = str(a.command)?.trim();
   if (!command) throw new ToolError("command is required.");
   if (!host.roots.length) throw new ToolError("No workspace folder is open.");
-  const allowed = isCommandAllowed(command, host.allowedCommands);
+  const allowed = isCommandAllowed(command, host.allowedCommands) || !!host.autoApproveCommand?.(command);
   if (!allowed && !(await host.approve({ kind: "command", detail: command }))) throw new ToolError("The user declined to run this command.");
   const timeout = Math.min(COMMAND_MAX_TIMEOUT, Math.max(1000, int(a.timeout_ms) ?? COMMAND_DEFAULT_TIMEOUT));
   const cwd = host.roots[0].fsPath;

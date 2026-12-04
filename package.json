@@ -186,9 +186,13 @@
       },
       {
         "command": "hooshi.openInEditor",
-        "title": "باز کردن در تب ویرایشگر",
+        "title": "هوشی: باز کردن گفتگو در تب ویرایشگر",
+        "shortTitle": "هوشی",
         "category": "Hooshi",
-        "icon": "$(link-external)"
+        "icon": {
+          "light": "media/hooshi-color.svg",
+          "dark": "media/hooshi-color.svg"
+        }
       },
       {
         "command": "hooshi.showUsage",
@@ -284,11 +288,6 @@
         {
           "command": "hooshi.showHistory",
           "group": "navigation@2",
-          "when": "view == hooshi.chat"
-        },
-        {
-          "command": "hooshi.openInEditor",
-          "group": "navigation@4",
           "when": "view == hooshi.chat"
         },
         {

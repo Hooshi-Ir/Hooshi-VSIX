@@ -25,8 +25,8 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { Marked } from "marked";
-import { SLASH_COMMANDS } from "../src/protocol";
-import type { Effort, FromWebview, ToWebview, UiMessage, UiState, UiToolStep, UiUsage } from "../src/protocol";
+import { PERMISSION_MODES, SLASH_COMMANDS } from "../src/protocol";
+import type { Effort, FromWebview, PermissionMode, ToWebview, UiMessage, UiState, UiToolStep, UiUsage } from "../src/protocol";
 
 declare function acquireVsCodeApi(): { postMessage(m: FromWebview): void; getState(): { draft?: string } | undefined; setState(s: { draft?: string }): void };
 
@@ -185,56 +185,88 @@ function signInScreen(): HTMLElement {
 }
 
 function chatScreen(s: UiState): HTMLElement {
-  return h("div", { class: "chat" }, topBar(s), showUsage ? usagePanel() : showHistory ? historyPanel(s) : messagesView(s), composer(s), footer(s));
+  return h("div", { class: "chat" }, topBar(), showUsage ? usagePanel() : showHistory ? historyPanel(s) : messagesView(s), planActions(s), composer(s), footer(s));
 }
 
-function topBar(s: UiState): HTMLElement {
-  const select = h("select", { id: "model", title: "انتخاب مدل" }) as HTMLSelectElement;
-  const groups = new Map<string, HTMLOptGroupElement>();
-  for (const m of s.models) {
-    let g = groups.get(m.provider);
-    if (!g) {
-      g = h("optgroup", { label: m.providerName }) as HTMLOptGroupElement;
-      groups.set(m.provider, g);
-      select.append(g);
-    }
-    g.append(h("option", { value: m.id, disabled: !m.allowed, selected: m.id === s.model, title: m.allowed ? m.hint ?? m.id : "نیازمند ارتقای پلن" }, m.allowed ? m.name : `🔒 ${m.name}`));
-  }
-  if (!s.models.length) select.append(h("option", { value: s.model, selected: true }, s.model));
-  select.onchange = () => send({ type: "setModel", id: select.value });
+// ------------------------------------------------------------------ icons (inline SVG, stroke style)
 
-  let effort: HTMLElement | undefined;
-  if (s.showEffort) {
-    const e = h("select", { id: "effort", class: "effort", title: "میزان فکر کردن مدل (reasoning effort)" }) as HTMLSelectElement;
-    for (const [v, label] of EFFORT_OPTIONS) e.append(h("option", { value: v, selected: v === s.effort }, label));
-    e.onchange = () => send({ type: "setEffort", effort: e.value as Effort });
-    effort = e;
-  }
-  const hist = h("button", { class: `icon${showHistory ? " active" : ""}`, title: "تاریخچه" }, "🕘");
-  hist.onclick = () => {
-    showHistory = !showHistory;
-    showUsage = false;
-    render();
-  };
-  const use = h("button", { class: `icon${showUsage ? " active" : ""}`, title: "مصرف و اعتبار" }, "📊");
-  use.onclick = () => {
-    showUsage = !showUsage;
-    showHistory = false;
-    if (showUsage) {
-      usage = { ...usage, loading: true };
-      send({ type: "loadUsage" });
-    }
-    render();
-  };
-  const fresh = h("button", { class: "icon", title: "گفتگوی جدید" }, "＋");
-  fresh.onclick = () => {
-    showHistory = false;
-    showUsage = false;
-    send({ type: "newChat" });
-  };
-  const tab = document.body.classList.contains("view") ? h("button", { class: "icon", title: "باز کردن در تب ویرایشگر" }, "⧉") : undefined;
-  if (tab) tab.onclick = () => send({ type: "openInEditor" });
-  return h("div", { class: "topbar" }, select, effort, use, hist, tab, fresh);
+const ICON_PATHS: Record<string, string> = {
+  plus: "M12 5v14M5 12h14",
+  slash: "M15 4 9 20",
+  hand: "M18 11V6a2 2 0 0 0-4 0v5M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-6-2.4l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15",
+  code: "m16 18 6-6-6-6M8 6l-6 6 6 6",
+  plan: "M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01",
+  bolt: "M13 2 3 14h9l-1 8 10-12h-9l1-8z",
+  chat: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
+  check: "M20 6 9 17l-5-5",
+  history: "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l4 2",
+  chart: "M3 3v18h18M7 16v-4M12 16V8M17 16v-7",
+  external: "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
+  newchat: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z",
+  upload: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12",
+  file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h5",
+  up: "M12 19V5M5 12l7-7 7 7",
+  stop: "M7 7h10v10H7z",
+  lock: "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
+  gauge: "M12 14l4-4M3.3 19a10 10 0 1 1 17.4 0",
+};
+
+function icon(name: string, cls = "ic"): SVGSVGElement {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", cls);
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(NS, "path");
+  p.setAttribute("d", ICON_PATHS[name] ?? "");
+  svg.append(p);
+  return svg;
+}
+
+function iconButton(name: string, title: string, onClick: () => void, active = false): HTMLElement {
+  const b = h("button", { class: `icon${active ? " active" : ""}`, title, "aria-label": title });
+  b.append(icon(name));
+  b.onclick = onClick;
+  return b;
+}
+
+function topBar(): HTMLElement {
+  const bar = h("div", { class: "topbar", dir: "rtl" }, h("span", { class: "spacer" }));
+  bar.append(
+    iconButton(
+      "chart",
+      "مصرف و اعتبار",
+      () => {
+        showUsage = !showUsage;
+        showHistory = false;
+        if (showUsage) {
+          usage = { ...usage, loading: true };
+          send({ type: "loadUsage" });
+        }
+        render();
+      },
+      showUsage,
+    ),
+    iconButton(
+      "history",
+      "گفتگوهای قبلی",
+      () => {
+        showHistory = !showHistory;
+        showUsage = false;
+        render();
+      },
+      showHistory,
+    ),
+  );
+  if (document.body.classList.contains("view")) bar.append(iconButton("external", "باز کردن در تب ویرایشگر", () => send({ type: "openInEditor" })));
+  bar.append(
+    iconButton("newchat", "گفتگوی جدید", () => {
+      showHistory = false;
+      showUsage = false;
+      send({ type: "newChat" });
+    }),
+  );
+  return bar;
 }
 
 function historyPanel(s: UiState): HTMLElement {
@@ -255,12 +287,13 @@ function historyPanel(s: UiState): HTMLElement {
 }
 
 const EFFORT_OPTIONS: [Effort, string][] = [
-  ["auto", "فکر: خودکار"],
-  ["low", "فکر: کم"],
-  ["medium", "فکر: متوسط"],
-  ["high", "فکر: زیاد"],
-  ["xhigh", "فکر: خیلی زیاد"],
+  ["auto", "خودکار"],
+  ["low", "کم"],
+  ["medium", "متوسط"],
+  ["high", "زیاد"],
+  ["xhigh", "خیلی زیاد"],
 ];
+const effortLabel = (e: Effort) => EFFORT_OPTIONS.find(([v]) => v === e)?.[1] ?? e;
 
 const fa = (n: number, digits = 0) => n.toLocaleString("fa-IR", { maximumFractionDigits: digits });
 
@@ -486,7 +519,7 @@ function approvalView(st: UiToolStep): HTMLElement {
   const box = h("div", { class: "approval", dir: "rtl" }, h("div", {}, text));
   if (a.kind !== "edit") box.append(h("pre", { class: "approval-detail", dir: "ltr" }, a.detail));
   const row = h("div", { class: "approval-actions" }, btn(a.kind === "command" ? "اجرا" : a.kind === "edit" ? "پذیرفتن" : "اجازه", "accept", "primary small"), btn("رد", "reject", "secondary small"));
-  if (a.kind === "edit") row.append(btn("پذیرفتن همهٔ ویرایش‌های این گفتگو", "always", "link"));
+  if (a.kind === "edit") row.append(btn("پذیرفتن و رفتن به حالت «ویرایش خودکار»", "always", "link"));
   box.append(row);
   return box;
 }
@@ -534,16 +567,61 @@ function scheduleMessage(index: number): void {
   });
 }
 
+// ------------------------------------------------------------------ composer (Claude-style pills + menus)
+
+type MenuKind = "plus" | "slash" | "model" | "mode";
+let openMenu: MenuKind | undefined;
+let modelFilter = "";
+
+function toggleMenu(kind: MenuKind): void {
+  openMenu = openMenu === kind ? undefined : kind;
+  modelFilter = "";
+  renderMenu();
+}
+
+function closeMenu(): void {
+  if (!openMenu) return;
+  openMenu = undefined;
+  renderMenu();
+}
+
+document.addEventListener("mousedown", (e) => {
+  const t = e.target as HTMLElement;
+  if (openMenu && !t.closest(".popover") && !t.closest("[data-menu]")) closeMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && openMenu) {
+    e.preventDefault();
+    closeMenu();
+    document.querySelector<HTMLTextAreaElement>("#input")?.focus();
+  }
+});
+
+const MODE_ICONS: Record<PermissionMode, string> = { manual: "hand", acceptEdits: "code", plan: "plan", auto: "bolt" };
+const modeInfo = (m: PermissionMode) => PERMISSION_MODES.find((x) => x.id === m) ?? PERMISSION_MODES[0];
+
+function cycleMode(): void {
+  if (!state) return;
+  const i = PERMISSION_MODES.findIndex((x) => x.id === state!.permissionMode);
+  send({ type: "setPermissionMode", mode: PERMISSION_MODES[(i + 1) % PERMISSION_MODES.length].id });
+}
+
 function composer(s: UiState): HTMLElement {
-  const ta = h("textarea", { id: "input", rows: "1", dir: "auto", placeholder: "سؤالتان را بنویسید… (Enter ارسال، Shift+Enter خط جدید)" }) as HTMLTextAreaElement;
+  const ta = h("textarea", { id: "input", rows: "1", dir: "auto", placeholder: s.busy ? "در حال کار… (پیام بعدی پس از پایان ارسال می‌شود)" : "از هوشی بپرسید یا بگویید چه کاری انجام دهد…  (/ برای دستورات)" }) as HTMLTextAreaElement;
   ta.value = vscode.getState()?.draft ?? "";
   ta.oninput = () => {
     autosize(ta);
     saveDraft();
+    renderSlashMenu(ta);
   };
   ta.onkeydown = (e) => {
+    if (e.key === "Tab" && e.shiftKey) {
+      e.preventDefault();
+      cycleMode();
+      return;
+    }
     const menu = slashMatches(ta.value);
-    if (menu.length && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !/\s/.test(ta.value.trim())  && !SLASH_COMMANDS.some((c) => `/${c.name}` === ta.value.trim())))) {
+    if (menu.length && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !/\s/.test(ta.value.trim()) && !SLASH_COMMANDS.some((c) => `/${c.name}` === ta.value.trim())))) {
       e.preventDefault();
       ta.value = `/${menu[0].name} `;
       autosize(ta);
@@ -560,17 +638,195 @@ function composer(s: UiState): HTMLElement {
       submit();
     }
   };
-  ta.addEventListener("input", () => renderSlashMenu(ta));
   setTimeout(() => autosize(ta));
-  const action = s.busy ? h("button", { class: "send stop", title: "توقف" }, "■") : h("button", { class: "send", title: "ارسال" }, "➤");
+
+  const plus = h("button", { class: "icon pill-icon", title: "پیوست", "data-menu": "plus" });
+  plus.append(icon("plus"));
+  plus.onclick = () => toggleMenu("plus");
+  const slash = h("button", { class: "icon pill-icon boxed", title: "دستورات", "data-menu": "slash" });
+  slash.append(icon("slash"));
+  slash.onclick = () => toggleMenu("slash");
+
+  const current = s.models.find((m) => m.id === s.model);
+  const modelPill = h("button", { class: "pill", title: "انتخاب مدل", "data-menu": "model", dir: "ltr" }, h("span", { class: "pill-name" }, current?.name ?? s.model.split("/").pop() ?? s.model));
+  if (s.showEffort && s.effort !== "auto") modelPill.append(h("span", { class: "pill-sub" }, effortLabel(s.effort)));
+  modelPill.onclick = () => toggleMenu("model");
+
+  const mode = modeInfo(s.permissionMode);
+  const modePill = h("button", { class: `pill mode-pill${s.agent.enabled ? "" : " off"} mode-${s.permissionMode}`, title: s.agent.enabled ? `${mode.label}: ${mode.description} (Shift+Tab برای تغییر)` : s.agent.reason ?? "", "data-menu": "mode" });
+  modePill.append(icon(s.agent.enabled ? MODE_ICONS[s.permissionMode] : "chat"), h("span", {}, s.agent.enabled ? mode.label : "فقط چت"));
+  modePill.onclick = () => toggleMenu("mode");
+
+  const action = h("button", { class: `send${s.busy ? " stop" : ""}`, title: s.busy ? "توقف" : "ارسال (Enter)" });
+  action.append(icon(s.busy ? "stop" : "up"));
   action.onclick = () => (s.busy ? send({ type: "stop" }) : submit());
-  return h("div", { class: "composer" }, h("div", { class: "slash-menu", id: "slash" }), h("div", { class: "chips", id: "chips" }), h("div", { class: "input-row" }, ta, action), toolbar(s));
+
+  const bar = h("div", { class: "composer-bar", dir: "rtl" }, plus, slash, modelPill, h("span", { class: "spacer" }), modePill, action);
+  const box = h("div", { class: "composer-box" }, h("div", { class: "chips", id: "chips" }), ta, bar);
+  const wrap = h("div", { class: "composer" }, h("div", { class: "slash-menu", id: "slash" }), h("div", { id: "menu" }), box);
+  if (!s.agent.enabled && s.agent.reason) wrap.append(agentReason(s));
+  setTimeout(renderMenu);
+  return wrap;
+}
+
+function agentReason(s: UiState): HTMLElement {
+  const row = h("div", { class: "agent-reason", dir: "rtl" }, h("span", {}, s.agent.reason!));
+  if (s.agent.fix) {
+    const label = { openFolder: "باز کردن پوشهٔ پروژه", enableAgent: "روشن کردن حالت عامل", pickModel: "تغییر مدل" }[s.agent.fix];
+    const fix = h("button", { class: "link-btn" }, label);
+    fix.onclick = () => (s.agent.fix === "pickModel" ? toggleMenu("model") : send({ type: "agentFix", fix: s.agent.fix! }));
+    row.append(fix);
+  }
+  return row;
+}
+
+function renderMenu(): void {
+  const slot = document.getElementById("menu");
+  if (!slot || !state) return;
+  document.querySelectorAll("[data-menu]").forEach((b) => b.classList.toggle("open", (b as HTMLElement).dataset.menu === openMenu));
+  if (!openMenu) {
+    slot.replaceChildren();
+    return;
+  }
+  const s = state;
+  const pop = h("div", { class: `popover pop-${openMenu}`, dir: "rtl", role: "menu" });
+  if (openMenu === "plus") pop.append(...plusMenu());
+  else if (openMenu === "slash") pop.append(...slashMenu());
+  else if (openMenu === "model") pop.append(...modelMenu(s));
+  else pop.append(...modeMenu(s));
+  slot.replaceChildren(pop);
+  pop.querySelector<HTMLInputElement>("input.menu-filter")?.focus();
+  pop.querySelector<HTMLElement>(".menu-item.selected")?.scrollIntoView({ block: "nearest" });
+}
+
+function menuItem(opts: { icon?: string; label: string; desc?: string; selected?: boolean; disabled?: boolean; ltr?: boolean; onClick: () => void }): HTMLElement {
+  const b = h("button", { class: `menu-item${opts.selected ? " selected" : ""}`, disabled: opts.disabled, role: "menuitem" });
+  if (opts.icon) b.append(icon(opts.icon, "ic menu-ic"));
+  b.append(h("span", { class: "menu-text" }, h("span", { class: "menu-label", dir: opts.ltr ? "ltr" : "auto" }, opts.label), opts.desc ? h("span", { class: "menu-desc", dir: "auto" }, opts.desc) : undefined));
+  if (opts.selected) b.append(icon("check", "ic menu-check"));
+  b.onclick = () => {
+    if (opts.disabled) return;
+    opts.onClick();
+  };
+  return b;
+}
+
+function plusMenu(): HTMLElement[] {
+  return [
+    menuItem({ icon: "upload", label: "پیوست فایل", desc: "انتخاب فایل از رایانه", onClick: () => (closeMenu(), send({ type: "attachFromDisk" })) }),
+    menuItem({ icon: "file", label: "اشاره به فایل", desc: "جستجو در فایل‌های پروژه (@)", onClick: () => (closeMenu(), send({ type: "attachFile" })) }),
+  ];
+}
+
+function slashMenu(): HTMLElement[] {
+  return [
+    h("div", { class: "menu-head" }, h("span", {}, "دستورات")),
+    ...SLASH_COMMANDS.map((c) =>
+      menuItem({
+        label: `/${c.name}`,
+        desc: c.description,
+        ltr: true,
+        onClick: () => {
+          closeMenu();
+          runSlash(c.name, "");
+        },
+      }),
+    ),
+  ];
+}
+
+function effortRow(s: UiState): HTMLElement {
+  const row = h("div", { class: "effort-row", title: "میزان فکر کردن مدل (reasoning effort)" }, icon("gauge", "ic menu-ic"), h("span", { class: "menu-label" }, "میزان فکر "), h("span", { class: "menu-desc inline" }, `(${effortLabel(s.effort)})`), h("span", { class: "spacer" }));
+  const dots = h("div", { class: "effort-dots", dir: "ltr", role: "radiogroup" });
+  for (const [v, label] of EFFORT_OPTIONS) {
+    const d = h("button", { class: `dot${v === s.effort ? " on" : ""}`, title: label, role: "radio", "aria-checked": v === s.effort ? "true" : "false" });
+    d.onclick = () => send({ type: "setEffort", effort: v });
+    dots.append(d);
+  }
+  row.append(dots);
+  return row;
+}
+
+function modelMenu(s: UiState): HTMLElement[] {
+  const out: HTMLElement[] = [h("div", { class: "menu-head" }, h("span", {}, "انتخاب مدل"))];
+  if (s.models.length > 8) {
+    const f = h("input", { class: "menu-filter", placeholder: "جستجوی مدل…", dir: "auto", value: modelFilter }) as HTMLInputElement;
+    f.oninput = () => {
+      modelFilter = f.value;
+      const list = document.querySelector(".popover .menu-list");
+      list?.replaceChildren(...modelItems(s));
+    };
+    f.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        (document.querySelector(".popover .menu-list .menu-item:not([disabled])") as HTMLButtonElement | null)?.click();
+      }
+    };
+    out.push(f);
+  }
+  out.push(h("div", { class: "menu-list" }, ...modelItems(s)));
+  if (s.showEffort) out.push(h("div", { class: "menu-sep" }), effortRow(s));
+  return out;
+}
+
+function modelItems(s: UiState): HTMLElement[] {
+  const q = modelFilter.trim().toLowerCase();
+  const items: HTMLElement[] = [];
+  let group = "";
+  for (const m of s.models) {
+    if (q && !`${m.name} ${m.id} ${m.providerName}`.toLowerCase().includes(q)) continue;
+    if (m.providerName !== group) {
+      group = m.providerName;
+      items.push(h("div", { class: "menu-group" }, group));
+    }
+    const ctx = m.contextWindow ? `زمینه ${m.contextWindow >= 1_000_000 ? `${fa(m.contextWindow / 1_000_000, 1)}M` : `${fa(Math.round(m.contextWindow / 1000))}K`}` : undefined;
+    const caps = [m.tools ? "عامل" : "فقط چت", m.reasoning ? "فکر" : undefined].filter(Boolean).join("، ");
+    const desc = m.allowed ? [m.hint, ctx, caps].filter(Boolean).join(" · ") : "نیازمند ارتقای پلن";
+    items.push(
+      menuItem({
+        icon: m.allowed ? undefined : "lock",
+        label: m.name,
+        desc,
+        ltr: true,
+        selected: m.id === s.model,
+        disabled: !m.allowed,
+        onClick: () => {
+          closeMenu();
+          send({ type: "setModel", id: m.id });
+        },
+      }),
+    );
+  }
+  if (!items.length) items.push(h("p", { class: "hint" }, s.models.length ? "مدلی پیدا نشد." : "فهرست مدل‌ها هنوز دریافت نشده است."));
+  return items;
+}
+
+function modeMenu(s: UiState): HTMLElement[] {
+  const out: HTMLElement[] = [h("div", { class: "menu-head" }, h("span", {}, "حالت‌ها"), h("span", { class: "spacer" }), h("span", { class: "kbd-hint", dir: "ltr" }, h("kbd", {}, "⇧"), " + ", h("kbd", {}, "tab")), h("span", { class: "menu-desc inline" }, " برای تغییر"))];
+  if (!s.agent.enabled && s.agent.reason) out.push(agentReason(s));
+  else if (!s.agent.trusted) out.push(h("div", { class: "agent-reason" }, "این فضای کاری غیرمطمئن (Restricted Mode) است؛ هوشی فقط می‌خواند و جستجو می‌کند."));
+  for (const m of PERMISSION_MODES) {
+    out.push(
+      menuItem({
+        icon: MODE_ICONS[m.id],
+        label: m.label,
+        desc: m.description,
+        selected: m.id === s.permissionMode,
+        onClick: () => {
+          closeMenu();
+          send({ type: "setPermissionMode", mode: m.id });
+        },
+      }),
+    );
+  }
+  if (s.showEffort) out.push(h("div", { class: "menu-sep" }), effortRow(s));
+  return out;
 }
 
 function slashMatches(value: string): typeof SLASH_COMMANDS {
   const m = value.match(/^\/(\S*)$/);
   if (!m) return [];
-  return SLASH_COMMANDS.filter((c) => c.name.startsWith(m[1].toLowerCase()));
+  return SLASH_COMMANDS.filter((c) => c.name.toLowerCase().startsWith(m[1].toLowerCase()));
 }
 
 function renderSlashMenu(ta: HTMLTextAreaElement): void {
@@ -590,37 +846,15 @@ function renderSlashMenu(ta: HTMLTextAreaElement): void {
   box.style.display = items.length ? "" : "none";
 }
 
-/** agent status, auto-accept toggle, context meter and compact button */
-function toolbar(s: UiState): HTMLElement {
-  const bar = h("div", { class: "toolbar", dir: "rtl" });
-  if (s.agent.enabled) {
-    bar.append(h("span", { class: "badge", title: s.agent.trusted ? "هوشی می‌تواند فایل‌های پروژه را بخواند، جستجو کند و با تأیید شما ویرایش کند یا فرمان اجرا کند." : "فضای کاری غیرمطمئن (Restricted Mode): فقط خواندن و جستجو" }, s.agent.trusted ? "🛠 عامل" : "🔒 فقط‌خواندنی"));
-    if (s.agent.trusted) {
-      const auto = h("label", { class: "toggle", title: "ویرایش‌های این گفتگو بدون نمایش diff و تأیید اعمال شوند (فرمان‌ها همچنان تأیید می‌خواهند)" });
-      const cb = h("input", { type: "checkbox", checked: s.agent.autoAccept }) as HTMLInputElement;
-      cb.onchange = () => send({ type: "toggleAutoAccept" });
-      auto.append(cb, " پذیرش خودکار ویرایش‌ها");
-      bar.append(auto);
-    }
-  } else if (s.agent.reason) {
-    bar.append(h("span", { class: "badge off", title: s.agent.reason }, "💬 فقط چت"));
-    // say *why* right there (not only in a tooltip) and offer the one-click fix
-    bar.append(h("span", { class: "agent-reason" }, s.agent.reason));
-    if (s.agent.fix) {
-      const label = { openFolder: "📂 باز کردن پوشهٔ پروژه", enableAgent: "🛠 روشن کردن حالت عامل", pickModel: "تغییر مدل" }[s.agent.fix];
-      const fix = h("button", { class: "link-btn" }, label);
-      fix.onclick = () => send({ type: "agentFix", fix: s.agent.fix! });
-      bar.append(fix);
-    }
-  }
-  bar.append(h("span", { class: "spacer" }));
-  const pct = Math.min(100, Math.round((s.context.used / Math.max(1, s.context.window)) * 100));
-  const meter = h("span", { class: `meter ${s.context.level}`, title: `زمینهٔ ارسالی ≈ ${fa(s.context.used)} از ${fa(s.context.window)} توکن${s.context.level !== "ok" ? " — برای ادامهٔ بهتر، گفتگو را فشرده کنید (/compact)" : ""}` }, h("span", { class: "meter-bar" }, h("span", { class: "meter-fill", style: `width:${pct}%` })), ` ${fa(pct)}٪`);
-  bar.append(meter);
-  const compact = h("button", { class: "icon small-text", title: "فشرده‌سازی تاریخچه (/compact)", disabled: s.busy || s.compacting || s.messages.length < 5 }, "🗜");
-  compact.onclick = () => send({ type: "compact" });
-  bar.append(compact);
-  return bar;
+/** Plan mode: once the plan is written, offer to carry it out. */
+function planActions(s: UiState): HTMLElement | undefined {
+  const last = s.messages.at(-1);
+  if (s.permissionMode !== "plan" || s.busy || !s.agent.enabled || !last || last.role !== "assistant" || last.pending || last.error || !last.content.trim()) return undefined;
+  const run = h("button", { class: "primary small" }, "اجرای طرح (ویرایش خودکار)");
+  run.onclick = () => send({ type: "executePlan", mode: "acceptEdits" });
+  const manual = h("button", { class: "secondary small" }, "اجرا با تأیید هر ویرایش");
+  manual.onclick = () => send({ type: "executePlan", mode: "manual" });
+  return h("div", { class: "plan-actions", dir: "rtl" }, h("span", {}, "طرح آماده است."), h("span", { class: "spacer" }), manual, run);
 }
 
 function renderChips(): void {
@@ -640,16 +874,45 @@ function renderChips(): void {
     chip.append(x);
     items.push(chip);
   });
-  const add = h("button", { class: "chip add", title: "افزودن فایل از پروژه" }, "@ فایل");
-  add.onclick = () => send({ type: "attachFile" });
-  items.push(add);
   box.replaceChildren(...items);
+  box.style.display = items.length ? "" : "none";
 }
 
+/** context meter, compact, session cost and account */
 function footer(s: UiState): HTMLElement {
+  const pct = Math.min(100, Math.round((s.context.used / Math.max(1, s.context.window)) * 100));
+  const meter = h(
+    "span",
+    { class: `meter ${s.context.level}`, title: `زمینهٔ ارسالی ≈ ${fa(s.context.used)} از ${fa(s.context.window)} توکن${s.context.level !== "ok" ? " — برای ادامهٔ بهتر، گفتگو را فشرده کنید (/compact)" : ""}` },
+    h("span", { class: "meter-bar" }, h("span", { class: "meter-fill", style: `width:${pct}%` })),
+    ` ${fa(pct)}٪`,
+  );
+  const compact = h("button", { class: "link", title: "خلاصه کردن تاریخچه برای آزاد کردن زمینه (/compact)", disabled: s.busy || s.compacting || s.messages.length < 5 }, "فشرده‌سازی");
+  compact.onclick = () => send({ type: "compact" });
   const acc = h("button", { class: "link", title: s.accountDetail ?? "" }, s.account ? `${s.mode === "apikey" ? "کیف API" : "اعتبار"}: ${s.account}` : "");
   acc.onclick = () => send({ type: "openBilling" });
-  return h("div", { class: "footer", dir: "rtl" }, h("span", {}, s.mode === "apikey" ? "🔑 کلید API" : `👤 ${s.userName ?? "اشتراک هوشی"}`), s.session ? h("span", { class: "session" }, s.session) : undefined, acc);
+  return h(
+    "div",
+    { class: "footer", dir: "rtl" },
+    h("span", {}, s.mode === "apikey" ? "🔑 کلید API" : `👤 ${s.userName ?? "اشتراک هوشی"}`),
+    meter,
+    compact,
+    h("span", { class: "spacer" }),
+    s.session ? h("span", { class: "session" }, s.session) : undefined,
+    acc,
+  );
+}
+
+function runSlash(name: string, arg: string): void {
+  if (name === "model" && !arg) return toggleMenu("model");
+  if ((name === "mode" || name === "effort") && !arg) return toggleMenu("mode");
+  if (name === "usage") {
+    showUsage = true;
+    showHistory = false;
+    usage = { ...usage, loading: true };
+    render();
+  }
+  send({ type: "slash", name, arg });
 }
 
 function submit(): void {
@@ -662,17 +925,8 @@ function submit(): void {
   autosize(ta);
   renderSlashMenu(ta);
   const slash = text.match(/^\/([a-z]+)(?:\s+([\s\S]*))?$/i);
-  if (slash && SLASH_COMMANDS.some((c) => c.name === slash[1].toLowerCase())) {
-    const name = slash[1].toLowerCase();
-    if (name === "usage") {
-      showUsage = true;
-      showHistory = false;
-      usage = { ...usage, loading: true };
-      render();
-    }
-    send({ type: "slash", name, arg: (slash[2] ?? "").trim() });
-    return;
-  }
+  const cmd = slash && SLASH_COMMANDS.find((c) => c.name.toLowerCase() === slash[1].toLowerCase());
+  if (cmd) return runSlash(cmd.name, (slash![2] ?? "").trim());
   send({ type: "send", text });
 }
 

@@ -19,15 +19,16 @@ import {
 } from "./context";
 import { DiffManager } from "./diff";
 import { ModelStore, PROVIDER_NAMES, showHooshiError } from "./models";
-import { WorkspaceRoot } from "./pathGuard";
+import { isRiskyCommand, WorkspaceRoot } from "./pathGuard";
 import { agentSystemPrompt, codeBlockFor, fence, relPath, systemPrompt } from "./prompts";
-import { FromWebview, ToWebview, UiMessage, UiState, UiToolStep } from "./protocol";
+import { FromWebview, PERMISSION_MODES, PermissionMode, ToWebview, UiMessage, UiState, UiToolStep } from "./protocol";
 import { parseArgs } from "./toolCalls";
 import { ApprovalRequest, EditReview, runTool, summarizeArgs, ToolHost, toolDefinitions } from "./tools";
 
 const STORE_KEY = "hooshi.conversations";
 const CURRENT_KEY = "hooshi.currentConversation";
 const EFFORT_KEY = "hooshi.effort";
+const MODE_KEY = "hooshi.permissionMode";
 const MAX_CONVERSATIONS = 30;
 const MAX_ATTACH_BYTES = 200_000;
 const MAX_STORED_API_CONTENT = 120_000;
@@ -202,7 +203,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       signedIn: this.signedIn,
       mode: this.auth.mode,
       userName: this.auth.userName,
-      models: this.models.models.map((m) => ({ id: m.id, name: m.name, provider: m.provider, providerName: PROVIDER_NAMES[m.provider] ?? m.provider, allowed: m.allowed, hint: m.hint })),
+      models: this.models.models.map((m) => ({
+        id: m.id,
+        name: m.name,
+        provider: m.provider,
+        providerName: PROVIDER_NAMES[m.provider] ?? m.provider,
+        allowed: m.allowed,
+        hint: m.hint,
+        contextWindow: m.contextWindow,
+        tools: m.capabilities.includes("tools"),
+        reasoning: m.capabilities.includes("reasoning"),
+      })),
       model: this.models.current,
       account: this.models.account?.label,
       accountDetail: this.models.account?.detail ?? this.models.accountError,
@@ -218,7 +229,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       effort: this.effort,
       showEffort: !!info?.capabilities.includes("reasoning"),
       showReasoning: config.showReasoning(),
-      agent: { ...agent, trusted: vscode.workspace.isTrusted, autoAccept: !!this.conversation.autoAccept },
+      agent: { ...agent, trusted: vscode.workspace.isTrusted },
+      permissionMode: this.permissionMode,
       context: { used, window, level: contextWarning(used, window) },
       session: this.sessionLabel(),
       compacting: this.compacting,
@@ -404,11 +416,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         if (m.fix === "pickModel") return void vscode.commands.executeCommand("hooshi.selectModel");
         await vscode.workspace.getConfiguration("hooshi").update("agent.enabled", true, vscode.ConfigurationTarget.Global);
         return this.pushState();
-      case "toggleAutoAccept":
-        this.conversation.autoAccept = !this.conversation.autoAccept;
-        if (this.conversation.autoAccept) for (const a of [...this.approvals.values()]) if (a.kind === "edit") a.settle("always");
-        await this.save();
-        return this.pushState();
+      case "setPermissionMode":
+        return this.setPermissionMode(m.mode);
+      case "executePlan":
+        await this.setPermissionMode(m.mode === "plan" ? "acceptEdits" : m.mode);
+        return this.send("طرح بالا را اجرا کن.", { skipEditor: true });
+      case "attachFromDisk": {
+        const picked = await vscode.window.showOpenDialog({ canSelectMany: true, title: "پیوست فایل به گفتگو" });
+        if (picked) await this.attachUris(picked);
+        return;
+      }
       case "compact":
         return this.compactCommand(m.focus);
       case "slash":
@@ -447,7 +464,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       }
       case "usage":
         return this.showUsage();
+      case "history":
+        return this.post({ type: "showHistory" });
+      case "attach":
+        return this.pickFiles();
+      case "mode": {
+        const q = arg.trim().toLowerCase();
+        const hit = PERMISSION_MODES.find((x) => x.id.toLowerCase() === q || x.label === arg.trim());
+        if (hit) return this.setPermissionMode(hit.id);
+        const pick = await vscode.window.showQuickPick(
+          PERMISSION_MODES.map((x) => ({ label: `${x.id === this.permissionMode ? "$(check) " : ""}${x.label}`, description: x.id, detail: x.description, mode: x.id })),
+          { title: "حالت کار هوشی" },
+        );
+        if (pick) return this.setPermissionMode(pick.mode);
+        return;
+      }
     }
+  }
+
+  get permissionMode(): PermissionMode {
+    const m = this.ctx.globalState.get<PermissionMode>(MODE_KEY);
+    return m && PERMISSION_MODES.some((x) => x.id === m) ? m : "manual";
+  }
+
+  async setPermissionMode(mode: PermissionMode): Promise<void> {
+    await this.ctx.globalState.update(MODE_KEY, mode);
+    // edits already waiting for review are accepted when switching to a mode that edits on its own
+    if (mode === "acceptEdits" || mode === "auto") for (const a of [...this.approvals.values()]) if (a.kind === "edit") a.settle("accept");
+    await this.pushState();
+  }
+
+  /** write tools are offered only in a trusted workspace and outside plan mode */
+  private writeAllowed(): boolean {
+    return vscode.workspace.isTrusted && this.permissionMode !== "plan";
   }
 
   // ------------------------------------------------------------------ settings-ish state
@@ -556,7 +605,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   }
 
   private systemFor(agent: boolean): string {
-    return agent ? agentSystemPrompt(this.roots().map((r) => r.name), vscode.workspace.isTrusted) : systemPrompt();
+    return agent ? agentSystemPrompt(this.roots().map((r) => r.name), vscode.workspace.isTrusted, this.permissionMode === "plan") : systemPrompt();
   }
 
   /** System prompt + history trimmed to the model's context window; consecutive user messages merged. */
@@ -580,7 +629,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 
   private estimateContext(agent: boolean): number {
     let n = estimateMessages(this.buildMessages(agent));
-    if (agent) n += estimateTokens(JSON.stringify(toolDefinitions(vscode.workspace.isTrusted)));
+    if (agent) n += estimateTokens(JSON.stringify(toolDefinitions(this.writeAllowed())));
     return n;
   }
 
@@ -622,7 +671,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 
         const result = await this.auth.client.chatStream(
           cred.mode,
-          { model, messages: this.buildMessages(agent), signal, tools: agent ? toolDefinitions(vscode.workspace.isTrusted) : undefined, reasoningEffort: effort },
+          { model, messages: this.buildMessages(agent), signal, tools: agent ? toolDefinitions(this.writeAllowed()) : undefined, reasoningEffort: effort },
           (d) => {
             if (d.content) r.content += d.content;
             if (d.reasoning) r.reasoning = (r.reasoning ?? "") + d.reasoning;
@@ -758,19 +807,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       trusted: vscode.workspace.isTrusted,
       signal,
       allowedCommands: config.agent.allowedCommands(),
+      autoApproveCommand: (command: string) => this.permissionMode === "auto" && !isRiskyCommand(command),
       approve: async (req: ApprovalRequest) => {
         if (!this.panel?.visible && !this.view?.visible) void this.reveal();
         const d = await waitForUser({ kind: req.kind, detail: req.detail });
         return d !== "reject";
       },
       reviewEdit: async (r: EditReview) => {
-        if (this.conversation.autoAccept) return true;
+        if (this.permissionMode === "acceptEdits" || this.permissionMode === "auto") return true;
         const handle = await this.diff.review(r.uri, r.exists, r.newText, `هوشی: ${r.display} ↔ پیشنهاد`);
         void waitForUser({ kind: "edit", detail: r.display }, (d) => {
-          if (d === "always") {
-            this.conversation.autoAccept = true;
-            void this.save();
-          }
+          if (d === "always") void this.setPermissionMode("acceptEdits");
           handle.settle(d !== "reject");
         });
         const accepted = await handle.decision;

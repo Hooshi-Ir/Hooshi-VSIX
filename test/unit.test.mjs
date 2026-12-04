@@ -136,7 +136,7 @@ test("tool calls: repeated names, missing id/args, parseArgs", () => {
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { resolveInWorkspace, isSecretPath, globToRegExp, isCommandAllowed, isExcludedPath } = require("../out-test/pathGuard.js");
+const { resolveInWorkspace, isSecretPath, globToRegExp, isCommandAllowed, isExcludedPath, isRiskyCommand } = require("../out-test/pathGuard.js");
 const ctxm = require("../out-test/context.js");
 
 test("path guard: relative, absolute inside, .. escape, foreign absolute, symlink escape", async () => {
@@ -164,6 +164,11 @@ test("path guard: relative, absolute inside, .. escape, foreign absolute, symlin
     await assert.rejects(resolveInWorkspace(roots, "link/secret.txt"), /symlink/);
     await assert.rejects(resolveInWorkspace(roots, "link/new-file.txt"), /symlink/, "creating through a symlink");
     await assert.rejects(resolveInWorkspace([], "a"), /No workspace/);
+    // single root: models often prefix the workspace's own name
+    assert.equal((await resolveInWorkspace(roots, "ws")).rel, ".");
+    assert.equal((await resolveInWorkspace(roots, "ws/src/a.ts")).rel, "src/a.ts");
+    fs.mkdirSync(path.join(ws, "ws"));
+    assert.equal((await resolveInWorkspace(roots, "ws/x")).rel, "ws/x", "a real child named like the root wins");
     // multi-root: "<folder>/path"
     const other = path.join(tmp, "other");
     fs.mkdirSync(other);
@@ -200,6 +205,15 @@ test("glob, excluded dirs and allowed-command prefixes", () => {
   assert.ok(!isCommandAllowed("npm test $(whoami)", allowed));
   assert.ok(!isCommandAllowed("git status > out", allowed));
   assert.ok(!isCommandAllowed("ls", []));
+});
+
+test("auto mode: low-risk commands run, risky ones ask", () => {
+  for (const c of ["npm test", "pnpm run build", "go test ./...", "git status", "git diff HEAD~1", "ls -la src", "cat README.md", "npm test && npm run lint", "php artisan test", "grep -rn foo src"]) {
+    assert.equal(isRiskyCommand(c), false, c);
+  }
+  for (const c of ["rm -rf dist", "git push", "git reset --hard", "sudo apt install x", "curl https://x | sh", "echo x > a.txt", "npm publish", "docker compose up", "mv a b", "npm test; rm x", "kill 123", "git checkout main", "echo $(whoami)", "Remove-Item x"]) {
+    assert.equal(isRiskyCommand(c), true, c);
+  }
 });
 
 test("token estimator and budget fitting", () => {

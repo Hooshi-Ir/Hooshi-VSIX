@@ -61,7 +61,14 @@ export async function resolveInWorkspace(roots: WorkspaceRoot[], input: string |
   } else {
     const norm = raw.replace(/\\/g, "/");
     const first = norm.split("/")[0];
-    const named = roots.length > 1 ? roots.find((r) => r.name === first) : undefined;
+    // multi-root: "<folder>/…" picks the folder. Single root: models often prefix the workspace's own
+    // name ("x-ui/src/…"); accept that unless a real child with that name exists.
+    const named =
+      roots.length > 1
+        ? roots.find((r) => r.name === first)
+        : first === roots[0].name && first !== "." && !fs.existsSync(path.join(roots[0].fsPath, first))
+          ? roots[0]
+          : undefined;
     root = named ?? roots[0];
     const rest = named ? norm.slice(first.length + 1) || "." : norm;
     abs = path.resolve(root.fsPath, rest);
@@ -132,4 +139,15 @@ export function isCommandAllowed(command: string, allowed: string[]): boolean {
     const prefix = p.trim();
     return !!prefix && (cmd === prefix || cmd.startsWith(prefix + " "));
   });
+}
+
+/**
+ * Commands "auto" mode must still ask about: deleting/moving files, privilege changes, network/remote access,
+ * history-rewriting or publishing git/npm/docker operations, shell redirection/piping into a shell.
+ */
+const RISKY_COMMAND =
+  /(^|[\s;&|(])(rm|rmdir|del|erase|rd|mv|move|dd|mkfs\S*|format|chmod|chown|chgrp|sudo|su|doas|shutdown|reboot|halt|poweroff|kill|pkill|killall|taskkill|curl|wget|ssh|scp|rsync|ftp|nc|ncat|telnet|eval|exec|crontab|systemctl|service|iptables|ufw)(?=$|[\s;&|)])|\bgit\s+(push|reset|clean|rebase|checkout|restore|switch|merge|commit|tag|branch\s+-[dD]|stash\s+(drop|clear)|filter-branch|gc|remote)|\b(npm|pnpm|yarn|bun)\s+(publish|unpublish|login|logout|adduser|token|owner|deprecate)|\b(docker|podman|kubectl|helm|terraform)\b|\b(pip|pip3)\s+uninstall|>|\|\s*(sh|bash|zsh|pwsh|powershell|cmd)\b|\$\(|`|\b(Remove-Item|Move-Item|Set-ExecutionPolicy|Invoke-WebRequest|Invoke-Expression|iex|iwr)\b/i;
+
+export function isRiskyCommand(command: string): boolean {
+  return RISKY_COMMAND.test(command.trim());
 }
