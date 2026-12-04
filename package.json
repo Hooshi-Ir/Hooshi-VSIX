@@ -1,7 +1,7 @@
 {
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
-  "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی به فایل‌های پروژه، چت با Claude، GPT، Gemini و Grok داخل VS Code، با اشتراک هوشی یا کلید API.",
+  "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT، Gemini و Grok داخل VS Code، با اشتراک هوشی یا کلید API.",
   "version": "0.2.0",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
