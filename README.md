@@ -23,6 +23,13 @@
 
 ## امکانات
 
+- **عامل کدنویسی (Agent) — جدید در ۰٫۲**: هوشی خودش فایل‌های پروژه را فهرست می‌کند، می‌خواند و جستجو می‌کند، خطاهای VS Code را می‌بیند، با تأیید شما فایل‌ها را ویرایش می‌کند یا می‌سازد و فرمان اجرا می‌کند (ساخت، تست، git). هر فراخوانی ابزار به‌صورت یک مرحلهٔ جمع‌شونده با وضعیت ✓/✗ در چت دیده می‌شود. اگر مدل انتخابی از ابزار پشتیبانی نکند، به حالت قبلی (پیوست فایل) برمی‌گردد و این را در چت می‌گوید.
+- **میزان فکر کردن (Effort)**: برای مدل‌های استدلالی، کنار انتخاب مدل بین «خودکار / کم / متوسط / زیاد / خیلی زیاد» انتخاب کنید.
+- **مدیریت زمینه**: نشانگر پرشدن پنجرهٔ زمینهٔ مدل در پایین چت (هشدار بالای ۸۰٪)، دکمهٔ 🗜 و دستور `/compact [تمرکز]` برای خلاصه کردن گفتگوهای طولانی (چهار پیام آخر عیناً حفظ می‌شوند).
+- **دستورهای اسلش** در جعبهٔ پیام: `/compact`، `/clear`، `/model`، `/effort <level>`، `/usage`.
+- **مصرف و اعتبار**: دکمهٔ 📊 یا دستور `Hooshi: مصرف و اعتبار` — اعتبار باقی‌مانده، نمودار مصرف روزانه و جدول مصرف هر مدل؛ در پایین چت هزینهٔ همین نشست نمایش داده می‌شود.
+- **چت در تب ویرایشگر**: دستور `Hooshi: باز کردن در تب ویرایشگر` (`Ctrl+Alt+Shift+H`) همان گفتگو را کنار کدتان باز می‌کند؛ نوار کناری و تب یک گفتگوی مشترک دارند و تب پس از بارگذاری دوبارهٔ پنجره بازیابی می‌شود.
+- **عیب‌یابی شبکه**: در خطای اتصال، علت دقیق (مثل `UND_ERR_CONNECT_TIMEOUT`، `ECONNRESET`، `ENOTFOUND` یا خطای گواهی SSL) با توضیح فارسی نشان داده می‌شود و جزئیات در Output ← Hooshi ثبت می‌شود. اگر درخواست قطعاً به سرور نرسیده باشد، یک بار خودکار تکرار می‌شود.
 - **چت در نوار کناری**: پاسخ زنده، Markdown و رنگ‌آمیزی کد، انتخاب مدل، دکمهٔ توقف، تاریخچهٔ گفتگوهای هر پروژه.
 - **پیوست زمینه**: فایل باز یا متن انتخاب‌شده خودکار پیوست می‌شود (با کلیک روی چیپ آن خاموش/روشن کنید). با «@ فایل» فایل‌های دیگر پروژه را اضافه کنید.
 - **روی هر بلوک کد**: کپی، درج در محل نشانگر، **اعمال** (نمایش تفاوت با فایل و دکمه‌های پذیرفتن/رد) و باز کردن در فایل جدید.
@@ -31,6 +38,28 @@
 - **پیام کامیت**: دکمهٔ ✨ در بخش Source Control از روی تغییرات stage‌شده پیام Conventional Commit می‌سازد.
 - **تکمیل خودکار کد** (ghost text): به‌طور پیش‌فرض خاموش است چون هر پیشنهاد از اعتبار شما کم می‌کند.
 - **نوار وضعیت**: مدل فعلی و اعتبار باقی‌مانده / موجودی کیف پول.
+
+### ابزارهای عامل و ایمنی
+
+| ابزار | کار | تأیید شما |
+|---|---|---|
+| `list_files` | فهرست فایل‌ها (با رعایت `.gitignore`، بدون `node_modules`/`.git`/`dist`/`build`) | لازم نیست |
+| `read_file` | خواندن فایل (با سقف اندازه و صفحه‌بندی خطوط) | لازم نیست |
+| `search` | جستجوی متن یا regex در فایل‌های پروژه | لازم نیست |
+| `get_diagnostics` | خطاها و هشدارهای VS Code | لازم نیست |
+| `edit_file` / `write_file` | ویرایش دقیق یا ساخت/بازنویسی فایل | **بله** — diff باز می‌شود و «پذیرفتن/رد» (در چت یا نوار عنوان diff). گزینهٔ «پذیرش خودکار ویرایش‌ها» فقط برای همان گفتگو است. |
+| `run_command` | اجرای فرمان در ریشهٔ پروژه (با سقف زمان و خروجی) | **همیشه** — متن دقیق فرمان نمایش داده می‌شود؛ مگر پیشوندش در `hooshi.agent.allowedCommands` باشد (فرمان‌های زنجیره‌ای با `;` `&&` `|` `>` `$(…)` همیشه تأیید می‌خواهند). |
+
+- همهٔ مسیرها باید داخل پوشه‌های فضای کاری باشند: `..`، مسیرهای مطلق بیرونی و symlinkهایی که به بیرون اشاره می‌کنند رد می‌شوند.
+- فایل‌های حساس (`.env*`، `*.pem`، `*.key`، `id_rsa*`، `.npmrc`) فقط با اجازهٔ صریح شما برای همان فراخوانی خوانده یا نوشته می‌شوند و در جستجو نادیده گرفته می‌شوند.
+- توکن ورود و کلید API شما هرگز در خروجی ابزارها قرار نمی‌گیرد (کلیدهای `hk-…` در خروجی‌ها حذف می‌شوند).
+- در فضای کاری غیرمطمئن (Restricted Mode) ویرایش، نوشتن و اجرای فرمان غیرفعال است و عامل فقط می‌خواند.
+- دکمهٔ توقف (■) مدل، ابزار در حال اجرا و فرمان‌ها را متوقف می‌کند. در هر پیام حداکثر `hooshi.agent.maxSteps` دور اجرا می‌شود.
+- **هشدار:** فرمانی که تأیید می‌کنید با دسترسی کامل کاربر شما اجرا می‌شود؛ پیش از تأیید آن را بخوانید.
+
+### نوار کناری دوم (Secondary Side Bar)
+
+VS Code به افزونه‌ها اجازه نمی‌دهد مستقیماً در نوار کناری دوم قرار بگیرند (فقط Activity Bar و Panel). برای داشتن هوشی در سمت دیگر صفحه (مثل Claude Code یا Copilot Chat): آیکون هوشی را از Activity Bar بگیرید و روی نوار کناری دوم بکشید (یا `View → Appearance → Secondary Side Bar` و سپس کشیدن نمای «چت هوشی» به آن). VS Code این جای‌گذاری را به خاطر می‌سپارد. راه دیگر: باز کردن چت در تب ویرایشگر.
 
 <!-- TODO: screenshots
 ![چت](media/screenshots/chat.png)
@@ -43,6 +72,7 @@
 |---|---|
 | `Ctrl+I` / `Cmd+I` | ویرایش با دستور |
 | `Ctrl+Alt+H` / `Cmd+Alt+H` | باز کردن چت |
+| `Ctrl+Alt+Shift+H` / `Cmd+Alt+Shift+H` | باز کردن چت در تب ویرایشگر |
 | `Ctrl+Alt+L` / `Cmd+Alt+L` | افزودن متن انتخاب‌شده به چت |
 
 ## تنظیمات
@@ -54,6 +84,12 @@
 | `hooshi.maxTokens` | `8192` | حداکثر طول پاسخ |
 | `hooshi.includeActiveFile` | `true` | پیوست خودکار فایل باز / متن انتخاب‌شده |
 | `hooshi.systemPrompt` | — | دستورالعمل اضافه برای مدل (سبک کدنویسی تیم و …) |
+| `hooshi.agent.enabled` | `true` | حالت عامل (ابزارهای پروژه) |
+| `hooshi.agent.maxSteps` | `25` | حداکثر دورهای ابزار در هر پیام |
+| `hooshi.agent.allowedCommands` | `[]` | پیشوند فرمان‌های مجاز بدون پرسش، مثل `["npm test", "git status"]` |
+| `hooshi.showReasoning` | `true` | نمایش «روند فکر کردن» مدل |
+| `hooshi.autoCompact` | `false` | خلاصه‌سازی خودکار تاریخچه بالای ۸۵٪ پنجرهٔ زمینه |
+| `hooshi.showEditorTitleButton` | `true` | دکمهٔ «باز کردن در تب» در نوار عنوان ویرایشگر |
 | `hooshi.inlineCompletions.enabled` | `false` | تکمیل خودکار (مصرف اعتبار دارد) |
 | `hooshi.inlineCompletions.model` | `openai/gpt-5.4-nano` | مدل سریع برای تکمیل خودکار |
 | `hooshi.inlineCompletions.debounceMs` | `400` | مکث پیش از درخواست پیشنهاد |
@@ -63,7 +99,7 @@
 
 ## حریم خصوصی
 
-کدی که در پیام‌ها می‌فرستید یا پیوست می‌کنید (فایل باز، متن انتخاب‌شده، فایل‌های «@ فایل»، diff کامیت و متن اطراف نشانگر در تکمیل خودکار) به سرور هوشی و سپس به سرویس‌دهندهٔ مدلی که انتخاب کرده‌اید (OpenAI، Anthropic، Google، xAI و …) ارسال می‌شود. افزونه هیچ داده‌ای برای تلمتری جمع نمی‌کند. اگر نمی‌خواهید فایل باز خودکار ارسال شود، `hooshi.includeActiveFile` را خاموش کنید.
+در حالت عامل، محتوای فایل‌هایی که مدل می‌خواند و خروجی فرمان‌هایی که تأیید می‌کنید هم برای مدل ارسال می‌شود. کدی که در پیام‌ها می‌فرستید یا پیوست می‌کنید (فایل باز، متن انتخاب‌شده، فایل‌های «@ فایل»، diff کامیت و متن اطراف نشانگر در تکمیل خودکار) به سرور هوشی و سپس به سرویس‌دهندهٔ مدلی که انتخاب کرده‌اید (OpenAI، Anthropic، Google، xAI و …) ارسال می‌شود. افزونه هیچ داده‌ای برای تلمتری جمع نمی‌کند. اگر نمی‌خواهید فایل باز خودکار ارسال شود، `hooshi.includeActiveFile` را خاموش کنید.
 
 </div>
 
@@ -72,6 +108,29 @@
 ## English
 
 **Hooshi** brings Claude, GPT, Gemini and Grok into VS Code for Persian-speaking developers, billed either from your **Hooshi subscription** (sign in through the browser) or pay-as-you-go with a **Hooshi API key** (`hk-…`).
+
+**New in 0.2**
+
+- **Coding agent**: the model can list, read and search workspace files, read VS Code diagnostics, edit/create files (shown as a diff you accept or reject, with an optional per-chat auto-accept) and run shell commands (always confirmed, unless the command prefix is in `hooshi.agent.allowedCommands`). Each tool call appears as a collapsible step. Models without the `tools` capability fall back to attach-context chat.
+- **Effort** selector (Auto/Low/Medium/High/Extra-high) for reasoning models, sent as `reasoning_effort`; `hooshi.showReasoning` hides thinking text.
+- **Context meter** (warns above 80%), **Compact** button and `/compact [focus]` (summarises older turns, keeps the last 4 messages); optional `hooshi.autoCompact` at 85%.
+- **Slash commands**: `/compact`, `/clear`, `/model`, `/effort <level>`, `/usage`.
+- **Usage view** (`Hooshi: مصرف و اعتبار`): remaining credits / wallet balance, daily chart, per-model table; session cost in the footer.
+- **Chat in an editor tab** (`Hooshi: باز کردن در تب ویرایشگر`, `Ctrl+Alt+Shift+H`), sharing one conversation with the sidebar and restored after reload. To put Hooshi in the **secondary side bar**, drag its Activity Bar icon there (VS Code does not let extensions contribute to it directly).
+- **Network diagnostics**: connection errors name the cause (`UND_ERR_CONNECT_TIMEOUT`, `ECONNRESET`, `ENOTFOUND`, TLS certificate errors…) with a Persian explanation, details go to the *Hooshi* output channel, and a request is retried once only when it certainly never reached the server.
+
+**Agent safety:** every path must resolve inside a workspace folder (`..`, foreign absolute paths and symlink escapes are rejected); `.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc` require per-call approval and are skipped by search; your token/API key never appears in tool output; in untrusted workspaces (Restricted Mode) edit/write/run tools are disabled. Commands you approve run with your user's permissions.
+
+| Setting | Default | |
+|---|---|---|
+| `hooshi.agent.enabled` | `true` | agent tools on/off |
+| `hooshi.agent.maxSteps` | `25` | max tool rounds per message |
+| `hooshi.agent.allowedCommands` | `[]` | command prefixes run without asking |
+| `hooshi.showReasoning` | `true` | show reasoning text |
+| `hooshi.autoCompact` | `false` | auto-compact at 85% of the context window |
+| `hooshi.showEditorTitleButton` | `true` | "open in editor tab" button in the editor title bar |
+
+**Since 0.1**
 
 - Sidebar chat with streaming Markdown, syntax highlighting, model picker, stop button and per-workspace history
 - Active file / selection and `@file` attachments as context

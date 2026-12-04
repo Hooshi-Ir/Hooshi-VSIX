@@ -1,23 +1,45 @@
 import * as crypto from "crypto";
 import * as vscode from "vscode";
-import { ChatMessage, HooshiError } from "./api";
+import { ChatMessage, ChatResult, HooshiError, ToolCall } from "./api";
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
+import {
+  AUTO_COMPACT_RATIO,
+  compactionSplit,
+  contextWarning,
+  DEFAULT_CONTEXT_WINDOW,
+  Effort,
+  EFFORT_LABELS,
+  EFFORTS,
+  estimateMessages,
+  estimateTokens,
+  fitToBudget,
+  parseEffort,
+  reasoningEffortParam,
+} from "./context";
 import { DiffManager } from "./diff";
-import { ModelStore, PROVIDER_NAMES } from "./models";
-import { codeBlockFor, fence, relPath, systemPrompt } from "./prompts";
-import { FromWebview, ToWebview, UiMessage, UiState } from "./protocol";
+import { ModelStore, PROVIDER_NAMES, showHooshiError } from "./models";
+import { WorkspaceRoot } from "./pathGuard";
+import { agentSystemPrompt, codeBlockFor, fence, relPath, systemPrompt } from "./prompts";
+import { FromWebview, ToWebview, UiMessage, UiState, UiToolStep } from "./protocol";
+import { parseArgs } from "./toolCalls";
+import { ApprovalRequest, EditReview, runTool, summarizeArgs, ToolHost, toolDefinitions } from "./tools";
 
 const STORE_KEY = "hooshi.conversations";
 const CURRENT_KEY = "hooshi.currentConversation";
+const EFFORT_KEY = "hooshi.effort";
 const MAX_CONVERSATIONS = 30;
 const MAX_ATTACH_BYTES = 200_000;
-const MAX_HISTORY_MESSAGES = 24;
 const MAX_STORED_API_CONTENT = 120_000;
+const KEEP_VERBATIM = 4;
+export const PANEL_VIEW_TYPE = "hooshi.chatPanel";
 
 interface StoredMessage extends UiMessage {
   /** what was actually sent to the model (text + attached context) */
   apiContent?: string;
+  /** agent round: tool calls the model made and their results (by call id) */
+  toolCalls?: ToolCall[];
+  toolResults?: Record<string, string>;
 }
 
 interface Conversation {
@@ -26,29 +48,50 @@ interface Conversation {
   createdAt: number;
   updatedAt: number;
   messages: StoredMessage[];
+  /** agent edits are applied without a diff review in this chat */
+  autoAccept?: boolean;
+}
+
+/** One rendered copy of the chat UI (sidebar view or editor panel). */
+interface Host {
+  webview: vscode.Webview;
+  ready: boolean;
+  kind: "view" | "panel";
 }
 
 const fa = (n: number, digits = 0) => n.toLocaleString("fa-IR", { maximumFractionDigits: digits });
+const HOOSHI_KEY_RE = /hk-[A-Za-z0-9_-]{16,}/g;
 
-export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+/**
+ * The single conversation controller. The sidebar view and the editor-tab panel are just two renderings
+ * of the same state; every change is broadcast to all attached webviews.
+ */
+export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.WebviewPanelSerializer, vscode.Disposable {
   static readonly viewId = "hooshi.chat";
+  private readonly hosts = new Set<Host>();
   private view?: vscode.WebviewView;
-  private ready = false;
+  private panel?: vscode.WebviewPanel;
   private queue: ToWebview[] = [];
   private conversation: Conversation;
   private abort?: AbortController;
+  private compacting = false;
   private attachments: vscode.Uri[] = [];
   private includeEditor = config.includeActiveFile();
   private lastEditor?: vscode.TextEditor;
   private signedIn = false;
   private readonly disposables: vscode.Disposable[] = [];
   private editorTimer?: NodeJS.Timeout;
+  private stateTimer?: NodeJS.Timeout;
+  /** pending approvals of tool steps, by step id */
+  private readonly approvals = new Map<string, { kind: "edit" | "command" | "secret"; settle: (d: "accept" | "reject" | "always") => void }>();
+  private session = { credits: 0, cost: 0, currency: "", requests: 0 };
 
   constructor(
     private readonly ctx: vscode.ExtensionContext,
     private readonly auth: AuthManager,
     private readonly models: ModelStore,
     private readonly diff: DiffManager,
+    private readonly log: vscode.OutputChannel,
   ) {
     const id = ctx.workspaceState.get<string>(CURRENT_KEY);
     this.conversation = this.conversations().find((c) => c.id === id) ?? this.blank();
@@ -63,27 +106,65 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }),
       auth.onDidChange(() => void this.pushState()),
       models.onDidChange(() => void this.pushState()),
+      vscode.workspace.onDidGrantWorkspaceTrust(() => void this.pushState()),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => void this.pushState()),
+      vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration("hooshi") && void this.pushState()),
     );
   }
 
-  // ------------------------------------------------------------------ webview
+  // ------------------------------------------------------------------ webviews
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
-    this.ready = false;
+    const host = this.attach(view.webview, "view");
+    view.onDidDispose(() => {
+      this.hosts.delete(host);
+      if (this.view === view) this.view = undefined;
+    });
+  }
+
+  /** Restore the editor-tab chat after a window reload. */
+  async deserializeWebviewPanel(panel: vscode.WebviewPanel): Promise<void> {
+    this.adoptPanel(panel);
+  }
+
+  /** Open (or reveal) the chat as an editor tab beside the current editor. */
+  openInEditor(): void {
+    if (this.panel) {
+      this.panel.reveal(this.panel.viewColumn ?? vscode.ViewColumn.Beside);
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(PANEL_VIEW_TYPE, "هوشی", { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false }, { enableScripts: true, retainContextWhenHidden: true });
+    this.adoptPanel(panel);
+  }
+
+  private adoptPanel(panel: vscode.WebviewPanel): void {
+    this.panel?.dispose();
+    this.panel = panel;
+    panel.iconPath = vscode.Uri.joinPath(this.ctx.extensionUri, "media", "icon.png");
+    const host = this.attach(panel.webview, "panel");
+    panel.onDidDispose(() => {
+      this.hosts.delete(host);
+      if (this.panel === panel) this.panel = undefined;
+    });
+  }
+
+  private attach(webview: vscode.Webview, kind: Host["kind"]): Host {
+    const host: Host = { webview, ready: false, kind };
+    this.hosts.add(host);
     const media = vscode.Uri.joinPath(this.ctx.extensionUri, "dist");
-    view.webview.options = { enableScripts: true, localResourceRoots: [media, vscode.Uri.joinPath(this.ctx.extensionUri, "media")] };
+    webview.options = { enableScripts: true, localResourceRoots: [media, vscode.Uri.joinPath(this.ctx.extensionUri, "media")] };
     const nonce = crypto.randomBytes(16).toString("base64");
-    const js = view.webview.asWebviewUri(vscode.Uri.joinPath(media, "webview.js"));
-    const css = view.webview.asWebviewUri(vscode.Uri.joinPath(media, "webview.css"));
+    const js = webview.asWebviewUri(vscode.Uri.joinPath(media, "webview.js"));
+    const css = webview.asWebviewUri(vscode.Uri.joinPath(media, "webview.css"));
     const csp = [
       "default-src 'none'",
-      `style-src ${view.webview.cspSource}`,
+      `style-src ${webview.cspSource}`,
       `script-src 'nonce-${nonce}'`,
-      `img-src ${view.webview.cspSource} https: data:`,
-      `font-src ${view.webview.cspSource}`,
+      `img-src ${webview.cspSource} https: data:`,
+      `font-src ${webview.cspSource}`,
     ].join("; ");
-    view.webview.html = `<!doctype html>
+    webview.html = `<!doctype html>
 <html lang="fa">
 <head>
 <meta charset="utf-8">
@@ -92,25 +173,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 <link rel="stylesheet" href="${css}">
 <title>هوشی</title>
 </head>
-<body>
+<body class="${kind}">
 <div id="app"></div>
 <script nonce="${nonce}" src="${js}"></script>
 </body>
 </html>`;
-    view.webview.onDidReceiveMessage((m: FromWebview) => void this.onMessage(m), undefined, this.disposables);
-    view.onDidDispose(() => {
-      this.view = undefined;
-      this.ready = false;
-    });
+    webview.onDidReceiveMessage((m: FromWebview) => void this.onMessage(m, host), undefined, this.disposables);
+    return host;
+  }
+
+  private readyHosts(): Host[] {
+    return [...this.hosts].filter((h) => h.ready);
   }
 
   private post(msg: ToWebview): void {
-    if (this.view && this.ready) void this.view.webview.postMessage(msg);
-    else if (msg.type === "prefill" || msg.type === "showHistory") this.queue.push(msg);
+    const hosts = this.readyHosts();
+    for (const h of hosts) void h.webview.postMessage(msg);
+    if (!hosts.length && (msg.type === "prefill" || msg.type === "showHistory" || msg.type === "showUsage")) this.queue.push(msg);
   }
 
   private async state(): Promise<UiState> {
     this.signedIn = await this.auth.isSignedIn();
+    const info = this.models.currentInfo();
+    const agent = this.agentStatus();
+    const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
+    const used = this.estimateContext(agent.enabled);
     return {
       signedIn: this.signedIn,
       mode: this.auth.mode,
@@ -120,7 +207,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       account: this.models.account?.label,
       accountDetail: this.models.account?.detail ?? this.models.accountError,
       conversationId: this.conversation.id,
-      messages: this.conversation.messages.map(({ apiContent: _omit, ...m }) => m),
+      messages: this.conversation.messages.map(({ apiContent: _a, toolCalls: _c, toolResults: _r, ...m }) => m),
       busy: !!this.abort,
       attachments: this.attachments.map((u) => ({ label: u.path.split("/").pop() ?? u.path, path: relPath(u) })),
       includeEditor: this.includeEditor,
@@ -128,11 +215,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       history: this.conversations()
         .filter((c) => c.messages.length)
         .map((c) => ({ id: c.id, title: c.title, updatedAt: c.updatedAt })),
+      effort: this.effort,
+      showEffort: !!info?.capabilities.includes("reasoning"),
+      showReasoning: config.showReasoning(),
+      agent: { ...agent, trusted: vscode.workspace.isTrusted, autoAccept: !!this.conversation.autoAccept },
+      context: { used, window, level: contextWarning(used, window) },
+      session: this.sessionLabel(),
+      compacting: this.compacting,
     };
   }
 
   private async pushState(): Promise<void> {
-    if (this.view && this.ready) void this.view.webview.postMessage({ type: "state", state: await this.state() } satisfies ToWebview);
+    const hosts = this.readyHosts();
+    if (!hosts.length) return;
+    const msg: ToWebview = { type: "state", state: await this.state() };
+    for (const h of hosts) void h.webview.postMessage(msg);
+  }
+
+  /** coalesce bursts of updates (tool steps) into one render */
+  private schedulePush(): void {
+    clearTimeout(this.stateTimer);
+    this.stateTimer = setTimeout(() => void this.pushState(), 30);
   }
 
   private postEditor(): void {
@@ -159,6 +262,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   // ------------------------------------------------------------------ public API (commands)
 
   async reveal(): Promise<void> {
+    if (this.panel) {
+      this.panel.reveal(undefined, false);
+      return;
+    }
     await vscode.commands.executeCommand(`${ChatViewProvider.viewId}.focus`);
   }
 
@@ -194,12 +301,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.post({ type: "showHistory" });
   }
 
+  async showUsage(): Promise<void> {
+    await this.reveal();
+    this.post({ type: "showUsage" });
+    await this.loadUsage();
+  }
+
   private waitReady(): Promise<void> {
-    if (this.ready) return Promise.resolve();
+    if (this.readyHosts().length) return Promise.resolve();
     return new Promise((resolve) => {
       const started = Date.now();
       const t = setInterval(() => {
-        if (this.ready || Date.now() - started > 10_000) {
+        if (this.readyHosts().length || Date.now() - started > 10_000) {
           clearInterval(t);
           resolve();
         }
@@ -209,12 +322,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   // ------------------------------------------------------------------ messages from webview
 
-  private async onMessage(m: FromWebview): Promise<void> {
+  private async onMessage(m: FromWebview, host: Host): Promise<void> {
     switch (m.type) {
       case "ready":
-        this.ready = true;
-        await this.pushState();
-        for (const q of this.queue.splice(0)) void this.view?.webview.postMessage(q);
+        host.ready = true;
+        void host.webview.postMessage({ type: "state", state: await this.state() } satisfies ToWebview);
+        for (const q of this.queue.splice(0)) void host.webview.postMessage(q);
         if (this.signedIn && !this.models.models.length) void this.models.refresh();
         return;
       case "send":
@@ -281,6 +394,95 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (this.conversation.id === m.id) return this.newChat();
         return this.pushState();
       }
+      case "setEffort":
+        return this.setEffort(m.effort);
+      case "approve":
+        this.approvals.get(m.id)?.settle(m.decision);
+        return;
+      case "toggleAutoAccept":
+        this.conversation.autoAccept = !this.conversation.autoAccept;
+        if (this.conversation.autoAccept) for (const a of [...this.approvals.values()]) if (a.kind === "edit") a.settle("always");
+        await this.save();
+        return this.pushState();
+      case "compact":
+        return this.compactCommand(m.focus);
+      case "slash":
+        return this.slash(m.name, m.arg);
+      case "loadUsage":
+        return this.loadUsage(m.days);
+      case "openInEditor":
+        return this.openInEditor();
+    }
+  }
+
+  private async slash(name: string, arg: string): Promise<void> {
+    switch (name) {
+      case "compact":
+        return this.compactCommand(arg || undefined);
+      case "clear":
+        return this.newChat();
+      case "model": {
+        const q = arg.trim().toLowerCase();
+        if (q) {
+          const hit = this.models.models.find((x) => x.id.toLowerCase() === q) ?? this.models.models.find((x) => x.allowed && (x.id.toLowerCase().includes(q) || x.name.toLowerCase().includes(q)));
+          if (hit?.allowed) return this.models.setCurrent(hit.id);
+          void vscode.window.showWarningMessage(`مدلی با «${arg}» پیدا نشد.`);
+        }
+        return this.models.selectInteractive();
+      }
+      case "effort": {
+        const e = parseEffort(arg);
+        if (e) return this.setEffort(e);
+        const pick = await vscode.window.showQuickPick(
+          EFFORTS.map((x) => ({ label: `${x === this.effort ? "$(check) " : ""}${EFFORT_LABELS[x]}`, description: x, effort: x })),
+          { title: "میزان فکر کردن مدل (Effort)" },
+        );
+        if (pick) return this.setEffort(pick.effort);
+        return;
+      }
+      case "usage":
+        return this.showUsage();
+    }
+  }
+
+  // ------------------------------------------------------------------ settings-ish state
+
+  get effort(): Effort {
+    const e = this.ctx.globalState.get<Effort>(EFFORT_KEY);
+    return e && EFFORTS.includes(e) ? e : "auto";
+  }
+
+  async setEffort(e: Effort): Promise<void> {
+    await this.ctx.globalState.update(EFFORT_KEY, e);
+    await this.pushState();
+  }
+
+  private roots(): WorkspaceRoot[] {
+    return (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === "file").map((f) => ({ name: f.name, fsPath: f.uri.fsPath }));
+  }
+
+  private agentStatus(): { enabled: boolean; reason?: string } {
+    if (!config.agent.enabled()) return { enabled: false, reason: "حالت عامل در تنظیمات (hooshi.agent.enabled) خاموش است." };
+    if (!this.roots().length) return { enabled: false, reason: "پوشه‌ای باز نیست؛ هوشی فقط فایل‌های پیوست‌شده را می‌بیند." };
+    const info = this.models.currentInfo();
+    if (info && !info.capabilities.includes("tools")) return { enabled: false, reason: `«${info.name}» از ابزارها پشتیبانی نمی‌کند؛ فقط فایل باز و فایل‌های پیوست‌شده ارسال می‌شوند.` };
+    return { enabled: true };
+  }
+
+  private sessionLabel(): string | undefined {
+    const s = this.session;
+    if (!s.requests) return undefined;
+    if (s.credits) return `این نشست: ${fa(s.credits, 2)} اعتبار`;
+    if (s.cost) return `این نشست: ${fa(s.cost)} ${s.currency === "IRT" || !s.currency ? "تومان" : s.currency}`;
+    return undefined;
+  }
+
+  private addCost(meta: ChatResult["meta"]): void {
+    this.session.requests++;
+    if (meta?.credits != null) this.session.credits += meta.credits;
+    if (meta?.cost != null) {
+      this.session.cost += meta.cost;
+      this.session.currency = meta.currency ?? this.session.currency;
     }
   }
 
@@ -303,58 +505,370 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     };
     this.attachments = [];
     this.conversation.messages.push(user);
-    if (this.conversation.messages.length === 1) this.conversation.title = text.replace(/\s+/g, " ").slice(0, 60);
+    if (this.conversation.messages.filter((m) => m.role === "user" && !m.kind).length === 1 && this.conversation.title === "گفتگوی جدید") {
+      this.conversation.title = text.replace(/\s+/g, " ").slice(0, 60);
+    }
     await this.run();
   }
 
   private async retry(): Promise<void> {
     if (this.abort) return;
     const msgs = this.conversation.messages;
-    if (msgs.at(-1)?.role === "assistant") msgs.pop();
-    if (msgs.at(-1)?.role !== "user") return;
+    // drop the failed reply (and only that: earlier completed agent rounds stay)
+    if (msgs.at(-1)?.role === "assistant" && (msgs.at(-1)?.error || !msgs.at(-1)?.toolCalls)) msgs.pop();
+    if (!msgs.length) return;
     await this.run();
+  }
+
+  /** OpenAI-format history for the next request. `flatten` turns tool rounds into plain text (model without tools). */
+  private buildHistory(flatten: boolean): ChatMessage[][] {
+    const groups: ChatMessage[][] = [];
+    for (const m of this.conversation.messages) {
+      if (m.error && !m.toolCalls?.length) continue;
+      if (m.pending && !m.toolCalls?.length) continue;
+      if (m.kind === "summary") {
+        groups.push([{ role: "user", content: `[Summary of the earlier part of this conversation]\n${m.content}` }]);
+        continue;
+      }
+      if (m.role === "user") {
+        groups.push([{ role: "user", content: m.apiContent ?? m.content }]);
+        continue;
+      }
+      const calls = m.toolCalls ?? [];
+      if (!calls.length) {
+        if (m.content) groups.push([{ role: "assistant", content: m.content }]);
+        continue;
+      }
+      const result = (c: ToolCall) => m.toolResults?.[c.id] ?? "Error: no result (the run was interrupted).";
+      if (flatten) {
+        const text = [m.content, ...calls.map((c) => `[tool ${c.function.name} ${c.function.arguments}]\n${result(c).slice(0, 4000)}`)].filter(Boolean).join("\n\n");
+        groups.push([{ role: "assistant", content: text }]);
+      } else {
+        groups.push([{ role: "assistant", content: m.content || null, tool_calls: calls }, ...calls.map((c): ChatMessage => ({ role: "tool", tool_call_id: c.id, content: result(c) }))]);
+      }
+    }
+    return groups;
+  }
+
+  private systemFor(agent: boolean): string {
+    return agent ? agentSystemPrompt(this.roots().map((r) => r.name), vscode.workspace.isTrusted) : systemPrompt();
+  }
+
+  /** System prompt + history trimmed to the model's context window; consecutive user messages merged. */
+  private buildMessages(agent: boolean): ChatMessage[] {
+    const groups = this.buildHistory(!agent);
+    const window = this.models.currentInfo()?.contextWindow || DEFAULT_CONTEXT_WINDOW;
+    const budget = Math.floor(window * 0.95) - Math.min(config.maxTokens(), Math.floor(window / 4));
+    let start = fitToBudget(groups.map((g) => estimateMessages(g)), budget, 1);
+    // the first message after the system prompt should be a user message
+    while (start < groups.length - 1 && groups[start][0].role !== "user") start++;
+    const out: ChatMessage[] = [{ role: "system", content: this.systemFor(agent) }];
+    for (const g of groups.slice(start)) {
+      for (const msg of g) {
+        const prev = out[out.length - 1];
+        if (msg.role === "user" && prev.role === "user") prev.content = `${prev.content}\n\n${msg.content}`;
+        else out.push({ ...msg });
+      }
+    }
+    return out;
+  }
+
+  private estimateContext(agent: boolean): number {
+    let n = estimateMessages(this.buildMessages(agent));
+    if (agent) n += estimateTokens(JSON.stringify(toolDefinitions(vscode.workspace.isTrusted)));
+    return n;
+  }
+
+  private redact(text: string, token?: string): string {
+    let t = text.replace(HOOSHI_KEY_RE, "[REDACTED]");
+    if (token && token.length >= 8) t = t.split(token).join("[REDACTED]");
+    return t;
   }
 
   private async run(): Promise<void> {
     const cred = await this.auth.credential();
     if (!cred) return;
     const model = this.models.current;
-    const history: ChatMessage[] = this.conversation.messages
-      .filter((m) => !m.error && !m.pending && (m.content || m.apiContent))
-      .slice(-MAX_HISTORY_MESSAGES)
-      .map((m) => ({ role: m.role, content: m.apiContent ?? m.content }));
-    const messages: ChatMessage[] = [{ role: "system", content: systemPrompt() }, ...history];
-
-    const reply: StoredMessage = { role: "assistant", content: "", pending: true };
-    this.conversation.messages.push(reply);
-    const index = this.conversation.messages.length - 1;
-    this.abort = new AbortController();
+    const info = this.models.currentInfo();
+    const status = this.agentStatus();
+    const agent = status.enabled;
+    const controller = new AbortController();
+    this.abort = controller;
+    const signal = controller.signal;
+    const maxSteps = config.agent.maxSteps();
+    const effort = reasoningEffortParam(this.effort, info?.capabilities);
+    const totals = { credits: 0, cost: 0, currency: "", hasCredits: false, hasCost: false };
+    let rounds = 0;
+    let reply: StoredMessage | undefined;
     await this.pushState();
 
     try {
-      const r = await this.auth.client.chatStream(cred.mode, { model, messages, signal: this.abort.signal }, (d) => {
-        if (d.content) reply.content += d.content;
-        if (d.reasoning) reply.reasoning = (reply.reasoning ?? "") + d.reasoning;
-        this.post({ type: "delta", index, ...d });
-      });
-      reply.content = r.content || reply.content;
-      reply.reasoning = r.reasoning || reply.reasoning;
-      const cost = r.meta?.credits != null ? `${fa(r.meta.credits, 2)} اعتبار` : r.meta?.cost != null ? `${fa(r.meta.cost)} تومان` : undefined;
-      reply.meta = [this.models.displayName(model), cost].filter(Boolean).join(" · ");
-      if (r.finishReason === "length") reply.meta += " · پاسخ به سقف طول رسید";
+      if (config.autoCompact()) {
+        const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
+        if (this.estimateContext(agent) > window * AUTO_COMPACT_RATIO) await this.compact(undefined, signal).catch((e) => this.log.appendLine(`[compact] auto-compact failed: ${(e as Error).message}`));
+      }
+      for (;;) {
+        const r: StoredMessage = { role: "assistant", content: "", pending: true };
+        reply = r;
+        if (rounds === 0 && !agent && status.reason && this.roots().length && config.agent.enabled()) r.notice = status.reason;
+        this.conversation.messages.push(r);
+        const index = this.conversation.messages.length - 1;
+        await this.pushState();
+
+        const result = await this.auth.client.chatStream(
+          cred.mode,
+          { model, messages: this.buildMessages(agent), signal, tools: agent ? toolDefinitions(vscode.workspace.isTrusted) : undefined, reasoningEffort: effort },
+          (d) => {
+            if (d.content) r.content += d.content;
+            if (d.reasoning) r.reasoning = (r.reasoning ?? "") + d.reasoning;
+            if (d.content || d.reasoning) this.post({ type: "delta", index, content: d.content, reasoning: d.reasoning });
+          },
+        );
+        r.content = result.content || r.content;
+        r.reasoning = result.reasoning || r.reasoning;
+        this.addCost(result.meta);
+        if (result.meta?.credits != null) {
+          totals.credits += result.meta.credits;
+          totals.hasCredits = true;
+        }
+        if (result.meta?.cost != null) {
+          totals.cost += result.meta.cost;
+          totals.hasCost = true;
+          totals.currency = result.meta.currency ?? totals.currency;
+        }
+        rounds++;
+
+        if (!agent || !result.toolCalls.length) {
+          r.pending = false;
+          if (result.finishReason === "length") r.notice = "پاسخ به سقف طول (hooshi.maxTokens) رسید.";
+          break;
+        }
+
+        // ---- execute tool calls sequentially
+        r.toolCalls = result.toolCalls;
+        r.toolResults = {};
+        r.steps = result.toolCalls.map((c) => {
+          const { args } = parseArgs(c.function.arguments);
+          return { id: c.id, name: c.function.name, summary: summarizeArgs(c.function.name, args), status: "running" } satisfies UiToolStep;
+        });
+        r.pending = false;
+        await this.pushState();
+        for (let i = 0; i < result.toolCalls.length; i++) {
+          const call = result.toolCalls[i];
+          const step = r.steps[i];
+          if (signal.aborted) {
+            r.toolResults[call.id] = "Error: stopped by the user before this tool ran.";
+            step.status = "error";
+            step.preview = "متوقف شد";
+            continue;
+          }
+          const { args, error } = parseArgs(call.function.arguments);
+          let output: string;
+          let ok: boolean;
+          if (error) {
+            ok = false;
+            output = `Error: ${error}. Send valid JSON arguments.`;
+          } else {
+            const started = Date.now();
+            const outcome = await runTool(this.toolHost(step, signal), call.function.name, args);
+            ok = outcome.ok;
+            output = this.redact(outcome.output, cred.token);
+            this.log.appendLine(`[agent] ${call.function.name} ${step.summary} → ${ok ? "ok" : "error"} (${Date.now() - started}ms, ${output.length} chars)`);
+          }
+          r.toolResults[call.id] = output;
+          step.status = ok ? "ok" : "error";
+          step.approval = undefined;
+          step.preview = output.length > 1500 ? `${output.slice(0, 1500)}\n…` : output;
+          this.schedulePush();
+        }
+        await this.save();
+        if (signal.aborted) {
+          r.meta = `${this.models.displayName(model)} · متوقف شد`;
+          reply = undefined;
+          break;
+        }
+        if (rounds >= maxSteps) {
+          const last: StoredMessage = { role: "assistant", content: "", notice: `به سقف ${fa(maxSteps)} مرحله در این نوبت رسید (hooshi.agent.maxSteps). برای ادامه بنویسید «ادامه بده».` };
+          this.conversation.messages.push(last);
+          reply = last;
+          break;
+        }
+      }
+      if (reply) {
+        const cost = totals.hasCredits ? `${fa(totals.credits, 2)} اعتبار` : totals.hasCost ? `${fa(totals.cost)} ${totals.currency === "IRT" || !totals.currency ? "تومان" : totals.currency}` : undefined;
+        reply.meta = [this.models.displayName(model), rounds > 1 ? `${fa(rounds)} مرحله` : undefined, cost].filter(Boolean).join(" · ");
+      }
     } catch (e) {
-      if ((e as Error).name === "AbortError") {
-        reply.meta = `${this.models.displayName(model)} · متوقف شد`;
+      const target = reply ?? this.conversation.messages.at(-1);
+      if ((e as Error).name === "AbortError" || signal.aborted) {
+        if (target && target.role === "assistant") target.meta = `${this.models.displayName(model)} · متوقف شد`;
+      } else if (target && target.role === "assistant") {
+        target.error = (e as Error).message;
+        if (e instanceof HooshiError) target.errorAction = e.action;
       } else {
-        reply.error = (e as Error).message;
-        if (e instanceof HooshiError) reply.errorAction = e.action;
+        await showHooshiError(e, this.auth);
       }
     } finally {
-      reply.pending = false;
-      this.abort = undefined;
+      for (const m of this.conversation.messages) {
+        m.pending = false;
+        for (const s of m.steps ?? []) if (s.status === "running" || s.status === "awaiting") {
+          s.status = "error";
+          s.approval = undefined;
+        }
+      }
+      for (const a of [...this.approvals.values()]) a.settle("reject");
+      this.approvals.clear();
+      if (this.abort === controller) this.abort = undefined;
+      clearTimeout(this.stateTimer);
       await this.save();
       await this.pushState();
       void this.models.refreshAccount();
+    }
+  }
+
+  /** Tool services bound to one step (for approvals shown on that step). */
+  private toolHost(step: UiToolStep, signal: AbortSignal): ToolHost {
+    const waitForUser = (approval: NonNullable<UiToolStep["approval"]>, onDecision?: (d: "accept" | "reject" | "always") => void): Promise<"accept" | "reject" | "always"> =>
+      new Promise((resolve) => {
+        step.status = "awaiting";
+        step.approval = approval;
+        const done = (d: "accept" | "reject" | "always") => {
+          if (!this.approvals.has(step.id)) return;
+          this.approvals.delete(step.id);
+          signal.removeEventListener("abort", onAbort);
+          step.status = "running";
+          step.approval = undefined;
+          onDecision?.(d);
+          this.schedulePush();
+          resolve(d);
+        };
+        const onAbort = () => done("reject");
+        signal.addEventListener("abort", onAbort, { once: true });
+        this.approvals.set(step.id, { kind: approval.kind, settle: done });
+        void this.pushState();
+      });
+
+    return {
+      roots: this.roots(),
+      trusted: vscode.workspace.isTrusted,
+      signal,
+      allowedCommands: config.agent.allowedCommands(),
+      approve: async (req: ApprovalRequest) => {
+        if (!this.panel?.visible && !this.view?.visible) void this.reveal();
+        const d = await waitForUser({ kind: req.kind, detail: req.detail });
+        return d !== "reject";
+      },
+      reviewEdit: async (r: EditReview) => {
+        if (this.conversation.autoAccept) return true;
+        const handle = await this.diff.review(r.uri, r.exists, r.newText, `هوشی: ${r.display} ↔ پیشنهاد`);
+        void waitForUser({ kind: "edit", detail: r.display }, (d) => {
+          if (d === "always") {
+            this.conversation.autoAccept = true;
+            void this.save();
+          }
+          handle.settle(d !== "reject");
+        });
+        const accepted = await handle.decision;
+        this.approvals.get(step.id)?.settle(accepted ? "accept" : "reject");
+        return accepted;
+      },
+    };
+  }
+
+  // ------------------------------------------------------------------ compaction
+
+  async compactFromCommand(): Promise<void> {
+    await this.reveal();
+    await this.compactCommand();
+  }
+
+  private async compactCommand(focus?: string): Promise<void> {
+    if (this.abort) {
+      void vscode.window.showWarningMessage("ابتدا پاسخ فعلی را متوقف کنید یا صبر کنید تمام شود.");
+      return;
+    }
+    const controller = new AbortController();
+    this.abort = controller;
+    try {
+      await this.compact(focus, controller.signal);
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") await showHooshiError(e, this.auth);
+    } finally {
+      if (this.abort === controller) this.abort = undefined;
+      await this.pushState();
+    }
+  }
+
+  /** Summarize older turns with the current model and keep the last few messages verbatim. */
+  private async compact(focus: string | undefined, signal: AbortSignal): Promise<void> {
+    const cred = await this.auth.credential();
+    if (!cred) return;
+    const msgs = this.conversation.messages;
+    const split = compactionSplit(
+      msgs.map((m) => ({ role: m.kind === "summary" ? "summary" : m.role, skip: !!m.pending || (!!m.error && !m.toolCalls) })),
+      KEEP_VERBATIM,
+    );
+    if (split <= 0) {
+      void vscode.window.showInformationMessage("گفتگو برای فشرده‌سازی هنوز کوتاه است.");
+      return;
+    }
+    const agent = this.agentStatus().enabled;
+    const before = this.estimateContext(agent);
+    const window = this.models.currentInfo()?.contextWindow || DEFAULT_CONTEXT_WINDOW;
+    const maxChars = Math.floor(window * 3.5 * 0.6);
+    let transcript = msgs
+      .slice(0, split)
+      .map((m) => {
+        if (m.kind === "summary") return `[Earlier summary]\n${m.content}`;
+        if (m.role === "user") return `USER:\n${m.apiContent ?? m.content}`;
+        const calls = (m.toolCalls ?? []).map((c) => `TOOL CALL ${c.function.name} ${c.function.arguments.slice(0, 500)}\nRESULT: ${(m.toolResults?.[c.id] ?? "").slice(0, 1500)}`);
+        return [`ASSISTANT:\n${m.content}`, ...calls].join("\n");
+      })
+      .join("\n\n");
+    if (transcript.length > maxChars) transcript = `${transcript.slice(0, maxChars / 3)}\n…\n${transcript.slice(transcript.length - (maxChars * 2) / 3)}`;
+
+    this.compacting = true;
+    await this.pushState();
+    try {
+      const r = await this.auth.client.complete(cred.mode, {
+        model: this.models.current,
+        signal,
+        maxTokens: 2048,
+        temperature: 0.2,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You compress a coding-assistant conversation so it can continue with less context. Write a dense summary in the conversation's language with these sections: Goals; Decisions and constraints; Files touched or inspected (paths, what changed); Current state; Open TODOs / next steps. Keep exact identifiers, paths, commands and error messages. No preamble.",
+          },
+          { role: "user", content: `${transcript}\n\n---\nSummarize the conversation above.${focus ? ` Focus especially on: ${focus}` : ""}` },
+        ],
+      });
+      this.addCost(r.meta);
+      const summary = r.content.trim();
+      if (!summary) throw new HooshiError("مدل خلاصه‌ای برنگرداند؛ دوباره تلاش کنید.");
+      const marker: StoredMessage = { role: "user", kind: "summary", content: summary, compact: { before, after: 0 } };
+      this.conversation.messages = [marker, ...msgs.slice(split)];
+      marker.compact = { before, after: this.estimateContext(agent) };
+      this.log.appendLine(`[compact] ${split} messages summarized: ~${before} → ~${marker.compact.after} tokens`);
+      await this.save();
+    } finally {
+      this.compacting = false;
+    }
+  }
+
+  // ------------------------------------------------------------------ usage
+
+  private async loadUsage(days = 14): Promise<void> {
+    const cred = await this.auth.credential();
+    if (!cred) {
+      this.post({ type: "usage", error: "ابتدا وارد هوشی شوید." });
+      return;
+    }
+    try {
+      this.post({ type: "usage", data: await this.auth.client.usage(cred.mode, days) });
+    } catch (e) {
+      this.post({ type: "usage", error: (e as Error).message });
     }
   }
 
@@ -465,6 +979,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   dispose(): void {
     this.abort?.abort();
     clearTimeout(this.editorTimer);
+    clearTimeout(this.stateTimer);
+    this.panel?.dispose();
     this.disposables.forEach((d) => d.dispose());
   }
 }

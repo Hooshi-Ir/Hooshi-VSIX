@@ -1,8 +1,8 @@
 {
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
-  "description": "دستیار کدنویسی هوشی: چت با Claude، GPT، Gemini و Grok داخل VS Code، با اشتراک هوشی یا کلید API.",
-  "version": "0.1.1",
+  "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی به فایل‌های پروژه، چت با Claude، GPT، Gemini و Grok داخل VS Code، با اشتراک هوشی یا کلید API.",
+  "version": "0.2.0",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
@@ -37,7 +37,8 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onWebviewPanel:hooshi.chatPanel"
   ],
   "contributes": {
     "viewsContainers": {
@@ -182,6 +183,24 @@
         "command": "hooshi.toggleInlineCompletions",
         "title": "فعال/غیرفعال کردن تکمیل خودکار",
         "category": "Hooshi"
+      },
+      {
+        "command": "hooshi.openInEditor",
+        "title": "باز کردن در تب ویرایشگر",
+        "category": "Hooshi",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "hooshi.showUsage",
+        "title": "مصرف و اعتبار",
+        "category": "Hooshi",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "hooshi.compact",
+        "title": "فشرده‌سازی تاریخچهٔ گفتگو",
+        "category": "Hooshi",
+        "icon": "$(fold)"
       }
     ],
     "submenus": [
@@ -249,6 +268,11 @@
           "command": "hooshi.rejectDiff",
           "group": "navigation@2",
           "when": "hooshi.diffActive && isInDiffEditor"
+        },
+        {
+          "command": "hooshi.openInEditor",
+          "group": "navigation@9",
+          "when": "activeWebviewPanelId != 'hooshi.chatPanel' && config.hooshi.showEditorTitleButton"
         }
       ],
       "view/title": [
@@ -260,6 +284,11 @@
         {
           "command": "hooshi.showHistory",
           "group": "navigation@2",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.openInEditor",
+          "group": "navigation@4",
           "when": "view == hooshi.chat"
         },
         {
@@ -280,6 +309,16 @@
         {
           "command": "hooshi.signOut",
           "group": "1_account@3",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.showUsage",
+          "group": "1_account@0",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.compact",
+          "group": "2_chat@1",
           "when": "view == hooshi.chat"
         }
       ],
@@ -328,6 +367,11 @@
         "key": "ctrl+alt+l",
         "mac": "cmd+alt+l",
         "when": "editorHasSelection"
+      },
+      {
+        "command": "hooshi.openInEditor",
+        "key": "ctrl+alt+shift+h",
+        "mac": "cmd+alt+shift+h"
       }
     ],
     "configuration": {
@@ -405,6 +449,47 @@
           "maximum": 1024,
           "description": "حداکثر طول هر پیشنهاد (توکن).",
           "order": 13
+        },
+        "hooshi.agent.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "حالت عامل: مدل با ابزارها فایل‌های پروژه را فهرست می‌کند، می‌خواند و جستجو می‌کند و با تأیید شما ویرایش می‌کند یا فرمان اجرا می‌کند. برای مدل‌های بدون قابلیت `tools` خودکار به حالت پیوست فایل برمی‌گردد.",
+          "order": 20
+        },
+        "hooshi.agent.maxSteps": {
+          "type": "number",
+          "default": 25,
+          "minimum": 1,
+          "maximum": 200,
+          "description": "حداکثر تعداد دور درخواست به مدل (با فراخوانی ابزار) در هر پیام شما.",
+          "order": 21
+        },
+        "hooshi.agent.allowedCommands": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "پیشوند فرمان‌هایی که عامل بدون پرسیدن اجرا می‌کند، مثل `npm test` یا `git status`. فرمان‌های زنجیره‌ای (`;`، `&&`، `|`، `>`، `$(…)`) همیشه تأیید می‌خواهند.",
+          "order": 22
+        },
+        "hooshi.showReasoning": {
+          "type": "boolean",
+          "default": true,
+          "description": "نمایش متن «روند فکر کردن» مدل‌های استدلالی در چت.",
+          "order": 23
+        },
+        "hooshi.autoCompact": {
+          "type": "boolean",
+          "default": false,
+          "description": "وقتی زمینهٔ گفتگو از ۸۵٪ پنجرهٔ مدل بیشتر شد، تاریخچه پیش از ارسال خودکار خلاصه شود.",
+          "order": 24
+        },
+        "hooshi.showEditorTitleButton": {
+          "type": "boolean",
+          "default": true,
+          "description": "دکمهٔ «باز کردن هوشی در تب ویرایشگر» در نوار عنوان ویرایشگر نمایش داده شود.",
+          "order": 25
         }
       }
     }
@@ -428,5 +513,14 @@
     "marked": "^18.4.0",
     "ovsx": "^1.1.1",
     "typescript": "^5.9.3"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "در فضای کاری غیرمطمئن، عامل هوشی فقط می‌تواند فایل‌ها را بخواند و جستجو کند؛ ویرایش فایل و اجرای فرمان غیرفعال است.",
+      "restrictedConfigurations": [
+        "hooshi.agent.allowedCommands"
+      ]
+    }
   }
 }

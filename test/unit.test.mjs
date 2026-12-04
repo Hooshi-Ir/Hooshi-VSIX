@@ -70,3 +70,236 @@ test("live public catalog parses (skipped offline)", async (t) => {
   assert.ok(models.every((m) => m.id.includes("/") && m.name && m.provider));
   console.log(`  live: ${models.length} chat models, e.g. ${models.slice(0, 3).map((m) => m.id).join(", ")}`);
 });
+
+// ------------------------------------------------------------------ v0.2.0
+
+const { describeNetworkError, networkErrorCode, shouldRetry } = require("../out-test/net.js");
+const { ToolCallAccumulator, parseArgs } = require("../out-test/toolCalls.js");
+
+const fetchFailed = (cause) => Object.assign(new TypeError("fetch failed"), { cause });
+
+test("network: cause code surfaced with Persian explanation", () => {
+  const d = describeNetworkError(fetchFailed(Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" })));
+  assert.equal(d.code, "UND_ERR_CONNECT_TIMEOUT");
+  assert.ok(/[؀-ۿ]/.test(d.message));
+  assert.equal(d.retrySafe, true);
+  assert.equal(describeNetworkError(fetchFailed({ code: "CERT_HAS_EXPIRED" })).code, "CERT_HAS_EXPIRED");
+  assert.ok(describeNetworkError(fetchFailed({ code: "CERT_HAS_EXPIRED" })).message.includes("SSL"));
+  assert.ok(describeNetworkError(fetchFailed({ code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" })).message.includes("SSL"));
+  assert.equal(describeNetworkError(new Error("x")).code, "unknown");
+});
+
+test("network: AggregateError (happy eyeballs) and nested causes", () => {
+  const agg = new AggregateError([Object.assign(new Error("a"), { code: "ECONNREFUSED" })], "all failed");
+  assert.equal(networkErrorCode(fetchFailed(agg)), "ECONNREFUSED");
+  assert.equal(networkErrorCode(fetchFailed({ cause: { code: "ENOTFOUND" } })), "ENOTFOUND");
+});
+
+test("network: retry only when the request never left the machine", () => {
+  for (const code of ["UND_ERR_CONNECT_TIMEOUT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH"]) {
+    assert.equal(shouldRetry(fetchFailed({ code }), 0, false), true, code);
+  }
+  for (const code of ["ECONNRESET", "UND_ERR_SOCKET", "ETIMEDOUT", "EPIPE", "CERT_HAS_EXPIRED", "UND_ERR_HEADERS_TIMEOUT"]) {
+    assert.equal(shouldRetry(fetchFailed({ code }), 0, false), false, code);
+  }
+  assert.equal(shouldRetry(fetchFailed({ code: "ECONNREFUSED" }), 1, false), false, "only one retry");
+  assert.equal(shouldRetry(fetchFailed({ code: "ECONNREFUSED" }), 0, true), false, "aborted");
+  assert.equal(shouldRetry(Object.assign(new Error("x"), { name: "AbortError" }), 0, false), false);
+});
+
+test("tool calls: partial arguments across deltas, parallel calls", () => {
+  const acc = new ToolCallAccumulator();
+  acc.add([{ index: 0, id: "call_a", type: "function", function: { name: "read_file", arguments: "" } }]);
+  acc.add([{ index: 0, function: { arguments: '{"pa' } }]);
+  acc.add([{ index: 1, id: "call_b", type: "function", function: { name: "search", arguments: '{"query":' } }]);
+  acc.add([{ index: 0, function: { arguments: 'th":"src/a.ts"}' } }, { index: 1, function: { arguments: '"foo"}' } }]);
+  const r = acc.result();
+  assert.equal(r.length, 2);
+  assert.deepEqual(r[0], { id: "call_a", type: "function", function: { name: "read_file", arguments: '{"path":"src/a.ts"}' } });
+  assert.equal(r[1].function.name, "search");
+  assert.deepEqual(JSON.parse(r[1].function.arguments), { query: "foo" });
+});
+
+test("tool calls: repeated names, missing id/args, parseArgs", () => {
+  const acc = new ToolCallAccumulator();
+  acc.add([{ index: 0, function: { name: "list_files" } }]);
+  acc.add([{ index: 0, function: { name: "list_files" } }]);
+  const [c] = acc.result();
+  assert.equal(c.function.name, "list_files");
+  assert.equal(c.function.arguments, "{}");
+  assert.ok(c.id.startsWith("call_"));
+  assert.deepEqual(parseArgs('{"a":1}').args, { a: 1 });
+  assert.ok(parseArgs("{oops").error);
+  assert.ok(parseArgs("[1]").error);
+});
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { resolveInWorkspace, isSecretPath, globToRegExp, isCommandAllowed, isExcludedPath } = require("../out-test/pathGuard.js");
+const ctxm = require("../out-test/context.js");
+
+test("path guard: relative, absolute inside, .. escape, foreign absolute, symlink escape", async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hooshi-")));
+  const ws = path.join(tmp, "ws");
+  const outside = path.join(tmp, "outside");
+  fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(ws, "src", "a.ts"), "x");
+  fs.writeFileSync(path.join(outside, "secret.txt"), "s");
+  fs.symlinkSync(outside, path.join(ws, "link"));
+  fs.symlinkSync(path.join(ws, "src"), path.join(ws, "inner-link"));
+  const roots = [{ name: "ws", fsPath: ws }];
+  try {
+    assert.equal((await resolveInWorkspace(roots, "src/a.ts")).rel, "src/a.ts");
+    assert.equal((await resolveInWorkspace(roots, "./src/../src/a.ts")).rel, "src/a.ts");
+    assert.equal((await resolveInWorkspace(roots, path.join(ws, "src", "a.ts"))).rel, "src/a.ts");
+    assert.equal((await resolveInWorkspace(roots, undefined)).rel, ".");
+    assert.equal((await resolveInWorkspace(roots, "src/new/file.ts")).rel, "src/new/file.ts", "non-existent file ok");
+    assert.equal((await resolveInWorkspace(roots, "inner-link/a.ts")).rel, "inner-link/a.ts", "symlink inside ok");
+    await assert.rejects(resolveInWorkspace(roots, "../outside/secret.txt"), /escapes/);
+    await assert.rejects(resolveInWorkspace(roots, "src/../../outside"), /escapes/);
+    await assert.rejects(resolveInWorkspace(roots, path.join(outside, "secret.txt")), /outside the workspace/);
+    await assert.rejects(resolveInWorkspace(roots, "/etc/passwd"), /outside the workspace/);
+    await assert.rejects(resolveInWorkspace(roots, "link/secret.txt"), /symlink/);
+    await assert.rejects(resolveInWorkspace(roots, "link/new-file.txt"), /symlink/, "creating through a symlink");
+    await assert.rejects(resolveInWorkspace([], "a"), /No workspace/);
+    // multi-root: "<folder>/path"
+    const other = path.join(tmp, "other");
+    fs.mkdirSync(other);
+    const multi = [roots[0], { name: "other", fsPath: other }];
+    const r = await resolveInWorkspace(multi, "other/x.txt");
+    assert.equal(r.root.name, "other");
+    assert.equal(r.display, "other/x.txt");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("secret files are refused without approval", () => {
+  for (const p of [".env", ".env.local", "config/.env.production", "certs/server.pem", "tls.key", "/home/u/.ssh/id_rsa", "id_rsa.pub", "id_ed25519", ".npmrc", "C:\\x\\.env"]) {
+    assert.equal(isSecretPath(p), true, p);
+  }
+  for (const p of ["src/env.ts", "environment.md", "keys.ts", "src/key.tsx", "README.md", "npmrc.md"]) {
+    assert.equal(isSecretPath(p), false, p);
+  }
+});
+
+test("glob, excluded dirs and allowed-command prefixes", () => {
+  assert.ok(globToRegExp("*.ts").test("src/a.ts"));
+  assert.ok(globToRegExp("src/**/*.{ts,tsx}").test("src/x/y/b.tsx"));
+  assert.ok(globToRegExp("src/**/*.ts").test("src/b.ts"));
+  assert.ok(!globToRegExp("src/*.ts").test("src/x/b.ts"));
+  assert.ok(isExcludedPath("a/node_modules/x.js") && isExcludedPath("dist/a.js") && !isExcludedPath("src/distance.ts"));
+  const allowed = ["npm test", "git status"];
+  assert.ok(isCommandAllowed("npm test", allowed));
+  assert.ok(isCommandAllowed("npm test -- --watch=false", allowed));
+  assert.ok(!isCommandAllowed("npm testing", allowed));
+  assert.ok(!isCommandAllowed("npm test && rm -rf /", allowed));
+  assert.ok(!isCommandAllowed("npm test; curl x", allowed));
+  assert.ok(!isCommandAllowed("npm test $(whoami)", allowed));
+  assert.ok(!isCommandAllowed("git status > out", allowed));
+  assert.ok(!isCommandAllowed("ls", []));
+});
+
+test("token estimator and budget fitting", () => {
+  assert.equal(ctxm.estimateTokens(""), 0);
+  assert.equal(ctxm.estimateTokens("a".repeat(35)), 10);
+  const n = ctxm.estimateMessages([{ content: "a".repeat(70) }, { content: null, tool_calls: [{ function: { name: "read_file", arguments: '{"path":"x"}' } }] }]);
+  assert.equal(n, 4 + 20 + 4 + 8 + 3 + 4);
+  assert.equal(ctxm.fitToBudget([10, 10, 10, 10], 25), 2);
+  assert.equal(ctxm.fitToBudget([100, 100], 10), 0, "never drops the last two");
+  assert.equal(ctxm.contextWarning(85, 100), "warn");
+  assert.equal(ctxm.contextWarning(10, 100), "ok");
+  const t = ctxm.truncateResult("x".repeat(30_000), 1000);
+  assert.ok(t.length < 1100 && t.includes("truncated 29000"));
+});
+
+test("compaction splitter keeps the last ~4 messages, prefers a user boundary", () => {
+  const roles = (s) => s.split("").map((c) => ({ role: c === "u" ? "user" : "assistant" }));
+  assert.equal(ctxm.compactionSplit(roles("uaua")), 0, "nothing to compact");
+  assert.equal(ctxm.compactionSplit(roles("uauaua")), 2);
+  assert.equal(ctxm.compactionSplit(roles("uauaaa")), 2, "moves back to a user message");
+  assert.equal(ctxm.compactionSplit(roles("uaaaaaaaaaaa")), 8, "agent rounds: assistant boundary");
+  const items = roles("uauaua");
+  items[2].skip = true;
+  assert.equal(ctxm.compactionSplit(items), 3, "skipped entries are never a boundary");
+});
+
+test("effort mapping", () => {
+  assert.equal(ctxm.reasoningEffortParam("auto", ["reasoning"]), undefined);
+  assert.equal(ctxm.reasoningEffortParam("high", ["reasoning"]), "high");
+  assert.equal(ctxm.reasoningEffortParam("xhigh", ["tools"]), undefined, "model cannot reason");
+  assert.equal(ctxm.reasoningEffortParam("low", undefined), "low", "unknown capabilities: pass through");
+  assert.equal(ctxm.parseEffort("Extra-high"), "xhigh");
+  assert.equal(ctxm.parseEffort("extra high"), "xhigh");
+  assert.equal(ctxm.parseEffort(" MEDIUM "), "medium");
+  assert.equal(ctxm.parseEffort("زیاد"), "high");
+  assert.equal(ctxm.parseEffort("nope"), undefined);
+});
+
+test("usage normalization: subscription and API key", () => {
+  const { normalizeIdeUsage, normalizeV1Usage } = require("../out-test/usage.js");
+  const today = new Date("2026-12-04T10:00:00Z");
+  const u = normalizeIdeUsage({
+    days: 3, plan: { slug: "pro", name: "Pro" }, credits: { total: 1000, used: 250, remaining: 750 },
+    totals: { requests: 3, input_tokens: 30, output_tokens: 15, credits: 6 },
+    data: [
+      { date: "2026-12-03", model: "a/x", kind: "chat", requests: 2, input_tokens: 20, output_tokens: 10, credits: 5 },
+      { date: "2026-12-04", model: "b/y", kind: "completion", requests: 1, input_tokens: 10, output_tokens: 5, credits: 1 },
+    ],
+  }, 14, today);
+  assert.deepEqual(u.daily.map((d) => d.date), ["2026-12-02", "2026-12-03", "2026-12-04"]);
+  assert.deepEqual(u.daily.map((d) => d.amount), [0, 5, 1]);
+  assert.equal(u.byModel[0].model, "a/x");
+  assert.equal(u.totals.amount, 6);
+  assert.equal(u.credits.remaining, 750);
+  const v = normalizeV1Usage({ currency: "IRT", data: [{ date: "2026-12-04", model: "a/x", requests: 1, cost: 120 }] }, { balance: 5000, min_required: 1000 }, 7, today);
+  assert.equal(v.daily.length, 7);
+  assert.equal(v.totals.amount, 120);
+  assert.equal(v.balance, 5000);
+  assert.equal(v.unit, "تومان");
+});
+
+test("tools: list/read/search/edit errors/run_command against a temp workspace", async () => {
+  const { runTool, toolDefinitions } = require("../out-test/tools.js");
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hooshi-tools-")));
+  fs.mkdirSync(path.join(tmp, "src"));
+  fs.mkdirSync(path.join(tmp, "node_modules", "x"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "src", "a.ts"), "﻿export const a = 1;\nexport const b = 1;\n");
+  fs.writeFileSync(path.join(tmp, "node_modules", "x", "i.js"), "a = 1");
+  fs.writeFileSync(path.join(tmp, ".env"), "TOKEN=hk-abcdefghijklmnopqrstuvwxyz");
+  const asked = [];
+  const host = {
+    roots: [{ name: "ws", fsPath: tmp }], trusted: true, signal: new AbortController().signal, allowedCommands: ["node -e"],
+    approve: async (r) => (asked.push(r), false),
+    reviewEdit: async () => false,
+  };
+  try {
+    const list = await runTool(host, "list_files", {});
+    assert.ok(list.ok && list.output.includes("src/a.ts") && !list.output.includes("node_modules"), list.output);
+    const read = await runTool(host, "read_file", { path: "src/a.ts", start_line: 2 });
+    assert.ok(read.ok && read.output.includes("2\texport const b = 1;") && !read.output.includes("const a"), read.output);
+    const s = await runTool(host, "search", { query: "const b" });
+    assert.ok(s.ok && s.output.includes("src/a.ts:2:"), s.output);
+    const sec = await runTool(host, "read_file", { path: ".env" });
+    assert.ok(!sec.ok && /denied/.test(sec.output) && asked[0].kind === "secret");
+    assert.ok(!(await runTool(host, "read_file", { path: "../x" })).ok);
+    const dup = await runTool(host, "edit_file", { path: "src/a.ts", old_string: "= 1;", new_string: "= 2;" });
+    assert.ok(!dup.ok && /2 times/.test(dup.output), dup.output);
+    const miss = await runTool(host, "edit_file", { path: "src/a.ts", old_string: "export  const a", new_string: "x" });
+    assert.ok(!miss.ok && /not found/.test(miss.output));
+    const rej = await runTool(host, "edit_file", { path: "src/a.ts", old_string: "const a = 1", new_string: "const a = 2" });
+    assert.ok(!rej.ok && /rejected/.test(rej.output), rej.output);
+    const cmd = await runTool(host, "run_command", { command: "node -e \"console.log(40+2)\"" });
+    assert.ok(cmd.ok && cmd.output.includes("42") && cmd.output.includes("exit code 0"), cmd.output);
+    const denied = await runTool(host, "run_command", { command: "echo hi" });
+    assert.ok(!denied.ok && /declined/.test(denied.output));
+    const untrusted = await runTool({ ...host, trusted: false }, "write_file", { path: "b.ts", content: "x" });
+    assert.ok(!untrusted.ok && /not trusted/.test(untrusted.output));
+    assert.ok(!toolDefinitions(false).some((t) => ["edit_file", "write_file", "run_command"].includes(t.function.name)));
+    assert.equal(toolDefinitions(true).length, 7);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

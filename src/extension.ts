@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { AuthManager } from "./auth";
-import { ChatViewProvider } from "./chatView";
+import { ChatViewProvider, PANEL_VIEW_TYPE } from "./chatView";
 import { editWithInstruction, registerEditorCommands } from "./commands";
 import { generateCommitMessage } from "./commit";
 import { DiffManager } from "./diff";
@@ -11,13 +11,18 @@ import { StatusBar } from "./statusBar";
 export function activate(ctx: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Hooshi");
   const auth = new AuthManager(ctx);
+  auth.client.logger = (line) => log.appendLine(line);
   const models = new ModelStore(ctx, auth);
   const diff = new DiffManager();
-  const chat = new ChatViewProvider(ctx, auth, models, diff);
+  const chat = new ChatViewProvider(ctx, auth, models, diff, log);
   ctx.subscriptions.push(log, auth, models, diff, chat, new StatusBar(auth, models));
 
   ctx.subscriptions.push(
     vscode.window.registerWebviewViewProvider(ChatViewProvider.viewId, chat, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.window.registerWebviewPanelSerializer(PANEL_VIEW_TYPE, chat),
+    vscode.commands.registerCommand("hooshi.openInEditor", () => chat.openInEditor()),
+    vscode.commands.registerCommand("hooshi.showUsage", () => chat.showUsage()),
+    vscode.commands.registerCommand("hooshi.compact", () => chat.compactFromCommand()),
     vscode.languages.registerInlineCompletionItemProvider({ pattern: "**" }, new InlineProvider(auth, log)),
     auth.onDidChange(() => void models.refresh()),
 

@@ -11,6 +11,13 @@ export const config = {
   maxTokens: () => cfg().get<number>("maxTokens") ?? 8192,
   includeActiveFile: () => cfg().get<boolean>("includeActiveFile") ?? true,
   systemPrompt: () => cfg().get<string>("systemPrompt") || "",
+  showReasoning: () => cfg().get<boolean>("showReasoning") ?? true,
+  autoCompact: () => cfg().get<boolean>("autoCompact") ?? false,
+  agent: {
+    enabled: () => cfg().get<boolean>("agent.enabled") ?? true,
+    maxSteps: () => Math.max(1, Math.min(200, cfg().get<number>("agent.maxSteps") ?? 25)),
+    allowedCommands: () => (cfg().get<string[]>("agent.allowedCommands") ?? []).filter((c) => typeof c === "string" && c.trim()),
+  },
   inline: {
     enabled: () => cfg().get<boolean>("inlineCompletions.enabled") ?? false,
     model: () => cfg().get<string>("inlineCompletions.model") || "openai/gpt-5.4-nano",

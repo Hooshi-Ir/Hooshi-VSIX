@@ -13,6 +13,43 @@ export interface UiMessage {
   /** e.g. "Claude Sonnet 5.5 · ۳٫۲ اعتبار" */
   meta?: string;
   pending?: boolean;
+  /** agent tool calls made in this round */
+  steps?: UiToolStep[];
+  /** "summary" = compacted history marker (sent to the model as context) */
+  kind?: "summary";
+  /** estimated tokens before/after compaction */
+  compact?: { before: number; after: number };
+  /** informational line shown above the reply (e.g. "this model has no tool support") */
+  notice?: string;
+}
+
+export interface UiToolStep {
+  id: string;
+  name: string;
+  /** short argument summary, e.g. a path or command */
+  summary: string;
+  status: "running" | "ok" | "error" | "awaiting";
+  /** first part of the result */
+  preview?: string;
+  /** set while waiting for the user */
+  approval?: { kind: "edit" | "command" | "secret"; detail: string };
+}
+
+export type Effort = "auto" | "low" | "medium" | "high" | "xhigh";
+
+export interface UiUsage {
+  mode: Mode;
+  /** "اعتبار" or "تومان" */
+  unit: string;
+  days: number;
+  plan?: string;
+  credits?: { total: number; used: number; remaining: number };
+  endsAt?: string;
+  balance?: number;
+  minRequired?: number;
+  totals: { requests: number; inputTokens: number; outputTokens: number; amount: number };
+  daily: { date: string; amount: number; requests: number }[];
+  byModel: { model: string; requests: number; inputTokens: number; outputTokens: number; amount: number }[];
 }
 
 export interface UiModel {
@@ -39,14 +76,40 @@ export interface UiState {
   includeEditor: boolean;
   editorLabel?: string;
   history: { id: string; title: string; updatedAt: number }[];
+  effort: Effort;
+  /** the selected model reports the "reasoning" capability */
+  showEffort: boolean;
+  showReasoning: boolean;
+  agent: {
+    /** tools are sent with requests */
+    enabled: boolean;
+    /** why tools are off (model without tool support, setting, no folder) */
+    reason?: string;
+    trusted: boolean;
+    autoAccept: boolean;
+  };
+  context: { used: number; window: number; level: "ok" | "warn" | "full" };
+  /** running credits / cost of this VS Code session */
+  session?: string;
+  compacting: boolean;
 }
+
+export const SLASH_COMMANDS: { name: string; args?: string; description: string }[] = [
+  { name: "compact", args: "[تمرکز]", description: "خلاصه کردن گفتگو برای آزاد کردن فضای زمینه" },
+  { name: "clear", description: "شروع گفتگوی جدید" },
+  { name: "model", args: "[نام]", description: "انتخاب مدل" },
+  { name: "effort", args: "<auto|low|medium|high|xhigh>", description: "میزان فکر کردن مدل" },
+  { name: "usage", description: "مصرف و اعتبار" },
+];
 
 export type ToWebview =
   | { type: "state"; state: UiState }
   | { type: "delta"; index: number; content?: string; reasoning?: string }
   | { type: "editor"; label?: string }
   | { type: "prefill"; text: string }
-  | { type: "showHistory" };
+  | { type: "showHistory" }
+  | { type: "showUsage" }
+  | { type: "usage"; data?: UiUsage; error?: string };
 
 export type FromWebview =
   | { type: "ready" }
@@ -68,4 +131,11 @@ export type FromWebview =
   | { type: "toggleEditor" }
   | { type: "loadConversation"; id: string }
   | { type: "deleteConversation"; id: string }
-  | { type: "openLink"; href: string };
+  | { type: "openLink"; href: string }
+  | { type: "setEffort"; effort: Effort }
+  | { type: "approve"; id: string; decision: "accept" | "reject" | "always" }
+  | { type: "toggleAutoAccept" }
+  | { type: "compact"; focus?: string }
+  | { type: "slash"; name: string; arg: string }
+  | { type: "loadUsage"; days?: number }
+  | { type: "openInEditor" };

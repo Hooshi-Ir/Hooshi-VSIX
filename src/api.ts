@@ -1,5 +1,9 @@
 import { config } from "./config";
+import { describeNetworkError, errorChain, RETRY_DELAY_MS, shouldRetry } from "./net";
+import type { UiUsage } from "./protocol";
 import { readSse } from "./sse";
+import { IdeUsageResponse, normalizeIdeUsage, normalizeV1Usage, V1UsageResponse } from "./usage";
+import { ToolCall, ToolCallAccumulator, ToolCallDelta } from "./toolCalls";
 
 export type Mode = "subscription" | "apikey";
 
@@ -28,9 +32,17 @@ export interface AccountInfo {
   detail?: string;
 }
 
-export interface ChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
+export type { ToolCall } from "./toolCalls";
+
+export type ChatMessage =
+  | { role: "system" | "user"; content: string }
+  | { role: "assistant"; content: string | null; tool_calls?: ToolCall[] }
+  | { role: "tool"; tool_call_id: string; content: string };
+
+/** OpenAI function-tool definition (passed through by the Hooshi API). */
+export interface ToolDefinition {
+  type: "function";
+  function: { name: string; description: string; parameters: Record<string, unknown> };
 }
 
 export interface ChatOptions {
@@ -42,6 +54,10 @@ export interface ChatOptions {
   signal?: AbortSignal;
   /** "completion" = inline suggestion: not counted against the plan's daily message limit */
   purpose?: "completion";
+  tools?: ToolDefinition[];
+  toolChoice?: "auto" | "none";
+  /** omitted = provider default ("Auto") */
+  reasoningEffort?: string;
 }
 
 export interface ChatResult {
@@ -51,11 +67,14 @@ export interface ChatResult {
   meta?: { model?: string; credits?: number; cost?: number; currency?: string };
   finishReason?: string;
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  toolCalls: ToolCall[];
 }
 
 export interface Delta {
   content?: string;
   reasoning?: string;
+  /** number of tool calls being streamed so far */
+  toolCalls?: number;
 }
 
 /** Error with a user-facing Persian message. */
@@ -73,16 +92,43 @@ export class HooshiError extends Error {
 
 const fa = (n: number) => Math.round(n).toLocaleString("fa-IR");
 
+export const USER_AGENT = `hooshi-vscode/${typeof __HOOSHI_VERSION__ === "string" ? __HOOSHI_VERSION__ : "dev"}`;
+
+/** Wrap a low-level fetch failure into a user-facing error that names the cause. */
+export function networkError(e: unknown): HooshiError {
+  const d = describeNetworkError(e);
+  const tail = d.code === "unknown" ? (e as Error)?.message ?? "fetch failed" : d.code;
+  return new HooshiError(`${d.message} اینترنت، VPN یا تنظیم پراکسی VS Code (http.proxy) را بررسی کنید. (${tail})`, 0, "network");
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+    function done() {
+      clearTimeout(t);
+      resolve();
+    }
+  });
+}
+
 export class HooshiClient {
+  /** diagnostics sink (the "Hooshi" output channel). Never receives tokens or request bodies. */
+  logger?: (line: string) => void;
+
   constructor(
     private readonly credential: () => Promise<Credential | undefined>,
     private readonly onUnauthorized: (mode: Mode) => void,
   ) {}
 
+  private log(line: string): void {
+    this.logger?.(`${new Date().toISOString()} ${line}`);
+  }
+
   // ------------------------------------------------------------------ http
 
   private async request(path: string, init: RequestInit & { auth?: boolean } = {}): Promise<Response> {
-    const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "hooshi-vscode/0.1.0", ...(init.headers as Record<string, string>) };
+    const headers: Record<string, string> = { Accept: "application/json", "User-Agent": USER_AGENT, ...(init.headers as Record<string, string>) };
     let cred: Credential | undefined;
     if (init.auth !== false) {
       cred = await this.credential();
@@ -90,15 +136,30 @@ export class HooshiClient {
       headers.Authorization = `Bearer ${cred.token}`;
     }
     if (init.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
-    let res: Response;
-    try {
-      res = await fetch(config.apiBaseUrl() + path, { ...init, headers });
-    } catch (e) {
-      if ((e as Error).name === "AbortError") throw e;
-      throw new HooshiError(`اتصال به سرور هوشی برقرار نشد. اینترنت یا تنظیم پراکسی VS Code را بررسی کنید. (${(e as Error).message})`, 0, "network");
-    }
+    const res = await this.fetchWithRetry(path, { ...init, headers });
     if (!res.ok) throw await this.toError(res, cred?.mode);
     return res;
+  }
+
+  /** fetch + readable network errors + one retry when the request certainly never left this machine. */
+  private async fetchWithRetry(path: string, init: RequestInit, url = config.apiBaseUrl() + path): Promise<Response> {
+    const method = init.method ?? "GET";
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await fetch(url, init);
+      } catch (e) {
+        if ((e as Error).name === "AbortError" || init.signal?.aborted) throw e;
+        const d = describeNetworkError(e);
+        this.log(`[net] ${method} ${path} failed (attempt ${attempt + 1}): ${d.code} — ${errorChain(e)}`);
+        if (shouldRetry(e, attempt, !!init.signal?.aborted)) {
+          this.log(`[net] retrying ${method} ${path} in ${RETRY_DELAY_MS}ms (request was never sent)`);
+          await delay(RETRY_DELAY_MS, init.signal ?? undefined);
+          if (init.signal?.aborted) throw e;
+          continue;
+        }
+        throw networkError(e);
+      }
+    }
   }
 
   private async toError(res: Response, mode?: Mode): Promise<HooshiError> {
@@ -170,14 +231,16 @@ export class HooshiClient {
     return { label: `${fa(b.balance)} تومان`, detail: `موجودی کیف پول API: ${fa(b.balance)} تومان` };
   }
 
+  /** Usage of the last `days` days: subscription credits, or API-key spend + wallet balance. */
+  async usage(mode: Mode, days = 14): Promise<UiUsage> {
+    if (mode === "subscription") return normalizeIdeUsage(await this.json<IdeUsageResponse>(`/api/ide/usage?days=${days}`), days);
+    const [u, b] = await Promise.all([this.json<V1UsageResponse>(`/v1/usage?days=${days}`), this.json<{ balance?: number; min_required?: number }>("/v1/balance").catch(() => undefined)]);
+    return normalizeV1Usage(u, b, days);
+  }
+
   /** Validate an API key without storing it. */
   async checkApiKey(key: string): Promise<{ balance: number; minRequired: number }> {
-    let res: Response;
-    try {
-      res = await fetch(config.apiBaseUrl() + "/v1/balance", { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" } });
-    } catch (e) {
-      throw new HooshiError(`اتصال به سرور هوشی برقرار نشد: ${(e as Error).message}`, 0, "network");
-    }
+    const res = await this.fetchWithRetry("/v1/balance", { headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "User-Agent": USER_AGENT } });
     if (!res.ok) throw await this.toError(res);
     const b = (await res.json()) as { balance: number; min_required?: number };
     return { balance: b.balance, minRequired: b.min_required ?? 0 };
@@ -200,43 +263,60 @@ export class HooshiClient {
       max_tokens: o.maxTokens ?? config.maxTokens(),
       temperature: o.temperature ?? config.temperature(),
       ...(o.stop ? { stop: o.stop } : {}),
+      ...(o.tools?.length ? { tools: o.tools, tool_choice: o.toolChoice ?? "auto" } : {}),
+      ...(o.reasoningEffort ? { reasoning_effort: o.reasoningEffort } : {}),
     });
   }
 
-  /** Streaming chat completion. Resolves with the full text; throws HooshiError or AbortError. */
+  /** Streaming chat completion. Resolves with the full text and tool calls; throws HooshiError or AbortError. */
   async chatStream(mode: Mode, o: ChatOptions, onDelta: (d: Delta) => void): Promise<ChatResult> {
     const res = await this.request(this.chatPath(mode), { method: "POST", body: this.body(o, true), signal: o.signal, headers: { Accept: "text/event-stream", ...this.purposeHeaders(o) } });
-    const out: ChatResult = { content: "", reasoning: "" };
+    const out: ChatResult = { content: "", reasoning: "", toolCalls: [] };
+    const calls = new ToolCallAccumulator();
     if (!res.body) throw new HooshiError("پاسخی از سرور دریافت نشد.", 502);
-    for await (const data of readSse(res.body)) {
-      if (data === "[DONE]") break;
-      let chunk: StreamChunk;
-      try {
-        chunk = JSON.parse(data) as StreamChunk;
-      } catch {
-        continue;
+    try {
+      for await (const data of readSse(res.body)) {
+        if (data === "[DONE]") break;
+        let chunk: StreamChunk;
+        try {
+          chunk = JSON.parse(data) as StreamChunk;
+        } catch {
+          continue;
+        }
+        if (chunk.error) {
+          const code = String(chunk.error.code ?? chunk.error.type ?? "");
+          const billing = ["credits_exhausted", "model_not_in_plan", "daily_limit", "insufficient_quota"].includes(code);
+          throw new HooshiError(chunk.error.message || "خطا در دریافت پاسخ از مدل.", typeof chunk.error.code === "number" ? chunk.error.code : billing ? 402 : 502, code, billing ? "billing" : undefined);
+        }
+        if (chunk.hooshi) out.meta = chunk.hooshi;
+        if (chunk.usage) out.usage = chunk.usage;
+        const choice = chunk.choices?.[0];
+        if (!choice) continue;
+        const d = choice.delta ?? {};
+        const delta: Delta = {};
+        if (d.content) {
+          out.content += d.content;
+          delta.content = d.content;
+        }
+        const r = d.reasoning_content ?? d.reasoning;
+        if (r) {
+          out.reasoning += r;
+          delta.reasoning = r;
+        }
+        if (d.tool_calls?.length) {
+          calls.add(d.tool_calls);
+          delta.toolCalls = calls.size;
+        }
+        if (delta.content || delta.reasoning || delta.toolCalls) onDelta(delta);
+        if (choice.finish_reason) out.finishReason = choice.finish_reason;
       }
-      if (chunk.error) {
-        throw new HooshiError(chunk.error.message || "خطا در دریافت پاسخ از مدل.", typeof chunk.error.code === "number" ? chunk.error.code : 502, String(chunk.error.code ?? chunk.error.type ?? ""), chunk.error.code === "credits_exhausted" ? "billing" : undefined);
-      }
-      if (chunk.hooshi) out.meta = chunk.hooshi;
-      if (chunk.usage) out.usage = chunk.usage;
-      const choice = chunk.choices?.[0];
-      if (!choice) continue;
-      const d = choice.delta ?? {};
-      const delta: Delta = {};
-      if (d.content) {
-        out.content += d.content;
-        delta.content = d.content;
-      }
-      const r = d.reasoning_content ?? d.reasoning;
-      if (r) {
-        out.reasoning += r;
-        delta.reasoning = r;
-      }
-      if (delta.content || delta.reasoning) onDelta(delta);
-      if (choice.finish_reason) out.finishReason = choice.finish_reason;
+    } catch (e) {
+      if ((e as Error).name === "AbortError" || o.signal?.aborted || e instanceof HooshiError) throw e;
+      // connection dropped while streaming: the request was sent, so never retry
+      this.log(`[net] stream interrupted: ${errorChain(e)}`);
+      throw networkError(e);
     }
+    out.toolCalls = calls.result();
     return out;
   }
 
@@ -247,7 +327,7 @@ export class HooshiClient {
       { method: "POST", body: this.body(o, false), signal: o.signal, headers: this.purposeHeaders(o) },
     );
     const c = r.choices?.[0];
-    return { content: c?.message?.content ?? "", reasoning: c?.message?.reasoning_content ?? "", meta: r.hooshi, finishReason: c?.finish_reason };
+    return { content: c?.message?.content ?? "", reasoning: c?.message?.reasoning_content ?? "", meta: r.hooshi, finishReason: c?.finish_reason, toolCalls: [] };
   }
 
   // ------------------------------------------------------------------ device login
@@ -262,10 +342,11 @@ export class HooshiClient {
     try {
       res = await fetch(config.apiBaseUrl() + "/api/ide/device/token", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": USER_AGENT },
         body: JSON.stringify({ device_code: deviceCode }),
       });
-    } catch {
+    } catch (e) {
+      this.log(`[net] device poll failed: ${errorChain(e)}`);
       return { error: "network" }; // transient: keep polling
     }
     const body = (await res.json().catch(() => ({}))) as { access_token?: string; user?: { name?: string }; error?: string | { code?: string } };
@@ -290,7 +371,7 @@ export interface DeviceStart {
 }
 
 interface StreamChunk {
-  choices?: { delta?: { content?: string | null; reasoning_content?: string; reasoning?: string }; finish_reason?: string | null }[];
+  choices?: { delta?: { content?: string | null; reasoning_content?: string; reasoning?: string; tool_calls?: ToolCallDelta[] }; finish_reason?: string | null }[];
   error?: { message?: string; type?: string; code?: string | number };
   hooshi?: ChatResult["meta"];
   usage?: ChatResult["usage"];

@@ -16,6 +16,24 @@ export function systemPrompt(): string {
   return extra ? `${base}\n\nAdditional instructions from the user:\n${extra}` : base;
 }
 
+/** System prompt for agent mode (tools available). */
+export function agentSystemPrompt(folders: string[], trusted: boolean): string {
+  const os = process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : "Linux";
+  const base = [
+    "You are Hooshi (هوشی), a coding agent running inside VS Code with direct access to the user's workspace through tools.",
+    `Workspace folders: ${folders.map((f) => `"${f}"`).join(", ") || "(none)"}. OS: ${os}. Paths are relative to the workspace root${folders.length > 1 ? ' (prefix with the folder name, e.g. "' + folders[1] + '/src/x.ts", for folders other than the first)' : ""}.`,
+    "Use list_files, search and read_file to explore; never guess file contents. Always read a file before editing it.",
+    trusted
+      ? "Change files with edit_file (exact, unique old_string) or write_file; the user reviews every change as a diff and may reject it. Use run_command for builds, tests and git; the user approves commands. Use get_diagnostics to check for errors after editing."
+      : "This workspace is in Restricted Mode: you can only read, search and inspect diagnostics; you cannot edit files or run commands. Show proposed code in fenced blocks instead.",
+    "Work step by step, keep tool calls focused, and stop when the task is done. Finish with a short summary of what you changed or found.",
+    "Reply in the user's language (usually Persian/Farsi); keep code, identifiers and technical terms in English. Use fenced Markdown code blocks with a language tag.",
+    "Selected code or attached files may be provided between <context> tags.",
+  ].join("\n");
+  const extra = config.systemPrompt().trim();
+  return extra ? `${base}\n\nAdditional instructions from the user:\n${extra}` : base;
+}
+
 export function relPath(uri: vscode.Uri): string {
   return vscode.workspace.asRelativePath(uri, false);
 }

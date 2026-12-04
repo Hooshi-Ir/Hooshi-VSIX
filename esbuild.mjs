@@ -1,16 +1,19 @@
 import * as esbuild from "esbuild";
+import { readFileSync } from "node:fs";
+
+const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 
 const production = process.argv.includes("--production");
 const watch = process.argv.includes("--watch");
 const test = process.argv.includes("--test");
 
-const common = { bundle: true, minify: production, sourcemap: !production, logLevel: "info" };
+const common = { bundle: true, minify: production, sourcemap: !production, logLevel: "info", define: { __HOOSHI_VERSION__: JSON.stringify(pkg.version) } };
 
 const builds = test
   ? [
       {
         ...common,
-        entryPoints: { sse: "src/sse.ts", text: "src/text.ts", api: "src/api.ts" },
+        entryPoints: { sse: "src/sse.ts", text: "src/text.ts", api: "src/api.ts", net: "src/net.ts", toolCalls: "src/toolCalls.ts", pathGuard: "src/pathGuard.ts", context: "src/context.ts", usage: "src/usage.ts", tools: "src/tools.ts" },
         outdir: "out-test",
         platform: "node",
         format: "cjs",

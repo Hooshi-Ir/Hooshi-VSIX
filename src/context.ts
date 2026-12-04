@@ -1,0 +1,100 @@
+// Context-window bookkeeping, compaction splitting and reasoning-effort mapping. Pure, unit-tested.
+
+export const CHARS_PER_TOKEN = 3.5;
+/** used when the catalog does not report a context window */
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+export const WARN_RATIO = 0.8;
+export const AUTO_COMPACT_RATIO = 0.85;
+export const TOOL_RESULT_LIMIT = 20_000;
+
+export function estimateTokens(text: string | null | undefined): number {
+  return text ? Math.ceil(text.length / CHARS_PER_TOKEN) : 0;
+}
+
+interface MessageLike {
+  content?: string | null;
+  tool_calls?: { function: { name: string; arguments: string } }[];
+}
+
+/** ≈ tokens of an OpenAI-style message list (content + tool-call arguments + small per-message overhead). */
+export function estimateMessages(messages: MessageLike[]): number {
+  let n = 0;
+  for (const m of messages) {
+    n += 4 + estimateTokens(m.content);
+    for (const c of m.tool_calls ?? []) n += 8 + estimateTokens(c.function.name) + estimateTokens(c.function.arguments);
+  }
+  return n;
+}
+
+/** Truncate a tool result for the model, keeping head and tail. */
+export function truncateResult(text: string, limit = TOOL_RESULT_LIMIT): string {
+  if (text.length <= limit) return text;
+  const head = Math.floor(limit * 0.75);
+  const tail = limit - head;
+  return `${text.slice(0, head)}\n… [truncated ${text.length - limit} characters] …\n${text.slice(text.length - tail)}`;
+}
+
+export interface CompactionItem {
+  role: string;
+  /** marker / failed / in-progress entries are skipped as boundaries */
+  skip?: boolean;
+}
+
+/**
+ * Index where the verbatim tail starts: everything before it is summarized.
+ * Keeps the last `keep` messages, moving the boundary back (at most `slack` steps) to a user message when possible.
+ * Returns 0 when there is nothing worth compacting.
+ */
+export function compactionSplit(items: CompactionItem[], keep = 4, slack = 4): number {
+  let start = items.length - keep;
+  if (start <= 0) return 0;
+  for (let i = start; i >= Math.max(1, start - slack); i--) {
+    if (items[i].role === "user" && !items[i].skip) return i;
+  }
+  // no user message nearby: an assistant boundary is still valid (summary goes in as a user message)
+  while (start < items.length && items[start].skip) start++;
+  return start >= items.length ? 0 : start;
+}
+
+/** Drop the oldest entries until the estimate fits `budget`; never drops the last `minKeep`. Returns the start index. */
+export function fitToBudget(sizes: number[], budget: number, minKeep = 2): number {
+  let total = sizes.reduce((a, b) => a + b, 0);
+  let start = 0;
+  while (total > budget && start < sizes.length - minKeep) total -= sizes[start++];
+  return start;
+}
+
+export function contextWarning(used: number, window: number): "ok" | "warn" | "full" {
+  const r = used / Math.max(1, window);
+  return r >= 1 ? "full" : r >= WARN_RATIO ? "warn" : "ok";
+}
+
+// ------------------------------------------------------------------ reasoning effort
+
+import type { Effort } from "./protocol";
+
+export type { Effort };
+export const EFFORTS: Effort[] = ["auto", "low", "medium", "high", "xhigh"];
+export const EFFORT_LABELS: Record<Effort, string> = { auto: "خودکار", low: "کم", medium: "متوسط", high: "زیاد", xhigh: "خیلی زیاد" };
+
+const EFFORT_ALIASES: Record<string, Effort> = {
+  auto: "auto", default: "auto", خودکار: "auto",
+  low: "low", کم: "low",
+  medium: "medium", med: "medium", متوسط: "medium",
+  high: "high", زیاد: "high",
+  xhigh: "xhigh", "x-high": "xhigh", "extra-high": "xhigh", extrahigh: "xhigh", max: "xhigh", "خیلی زیاد": "xhigh",
+};
+
+/** Parse user input (`/effort high`, "Extra-high", "زیاد") into an effort level. */
+export function parseEffort(input: string | undefined): Effort | undefined {
+  const t = (input ?? "").trim().toLowerCase();
+  if (!t) return undefined;
+  return EFFORT_ALIASES[t] ?? EFFORT_ALIASES[t.replace(/[\s_-]+/g, "")];
+}
+
+/** Value for the request's `reasoning_effort`, or undefined to omit it (Auto, or the model can't reason). */
+export function reasoningEffortParam(effort: Effort | undefined, capabilities: string[] | undefined): string | undefined {
+  if (!effort || effort === "auto") return undefined;
+  if (capabilities && !capabilities.includes("reasoning")) return undefined;
+  return effort;
+}
