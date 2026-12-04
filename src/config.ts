@@ -20,7 +20,7 @@ export const config = {
   },
   inline: {
     enabled: () => cfg().get<boolean>("inlineCompletions.enabled") ?? false,
-    model: () => cfg().get<string>("inlineCompletions.model") || "openai/gpt-5.4-nano",
+    model: () => cfg().get<string>("inlineCompletions.model") || "anthropic/claude-haiku-5-5",
     debounceMs: () => cfg().get<number>("inlineCompletions.debounceMs") ?? 400,
     maxTokens: () => cfg().get<number>("inlineCompletions.maxTokens") ?? 128,
   },

@@ -1,7 +1,7 @@
 {
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
-  "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT، Gemini و Grok داخل VS Code، با اشتراک هوشی یا کلید API.",
+  "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT و Gemini داخل VS Code، با اشتراک هوشی یا کلید API.",
   "version": "0.2.0",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
@@ -30,7 +30,6 @@
     "chatgpt",
     "claude",
     "gemini",
-    "grok",
     "copilot",
     "persian",
     "فارسی"
@@ -430,7 +429,7 @@
         },
         "hooshi.inlineCompletions.model": {
           "type": "string",
-          "default": "openai/gpt-5.4-nano",
+          "default": "anthropic/claude-haiku-5-5",
           "description": "مدل سریع و ارزان برای تکمیل خودکار.",
           "order": 11
         },

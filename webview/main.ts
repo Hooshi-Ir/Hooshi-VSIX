@@ -176,7 +176,7 @@ function signInScreen(): HTMLElement {
     "div",
     { class: "welcome", dir: "rtl" },
     h("div", { class: "logo" }, "هوشی"),
-    h("p", {}, "دستیار کدنویسی هوشی: Claude، GPT، Gemini و Grok داخل VS Code."),
+    h("p", {}, "دستیار کدنویسی هوشی: Claude، GPT و Gemini داخل VS Code."),
     btn1,
     h("p", { class: "hint" }, "مصرف از اعتبار پلن ماهانهٔ شما. در مرورگر وارد هوشی می‌شوید و اتصال را تأیید می‌کنید."),
     btn2,

@@ -2,7 +2,7 @@
 
 <div dir="rtl">
 
-دستیار کدنویسی **هوشی** داخل VS Code: با Claude، GPT، Gemini و Grok کد بنویسید، توضیح بگیرید، باگ پیدا کنید و تغییرات را مستقیم در فایل‌ها اعمال کنید. بدون فیلترشکن و با پرداخت تومانی.
+دستیار کدنویسی **هوشی** داخل VS Code: با Claude، GPT و Gemini کد بنویسید، توضیح بگیرید، باگ پیدا کنید و تغییرات را مستقیم در فایل‌ها اعمال کنید. بدون فیلترشکن و با پرداخت تومانی.
 
 ## نصب
 
@@ -91,7 +91,7 @@ VS Code به افزونه‌ها اجازه نمی‌دهد مستقیماً د�
 | `hooshi.autoCompact` | `false` | خلاصه‌سازی خودکار تاریخچه بالای ۸۵٪ پنجرهٔ زمینه |
 | `hooshi.showEditorTitleButton` | `true` | دکمهٔ «باز کردن در تب» در نوار عنوان ویرایشگر |
 | `hooshi.inlineCompletions.enabled` | `false` | تکمیل خودکار (مصرف اعتبار دارد) |
-| `hooshi.inlineCompletions.model` | `openai/gpt-5.4-nano` | مدل سریع برای تکمیل خودکار |
+| `hooshi.inlineCompletions.model` | `anthropic/claude-haiku-5-5` | مدل سریع برای تکمیل خودکار |
 | `hooshi.inlineCompletions.debounceMs` | `400` | مکث پیش از درخواست پیشنهاد |
 | `hooshi.inlineCompletions.maxTokens` | `128` | طول هر پیشنهاد |
 | `hooshi.apiBaseUrl` | `https://api.hooshi.ai` | آدرس API |
@@ -107,7 +107,7 @@ VS Code به افزونه‌ها اجازه نمی‌دهد مستقیماً د�
 
 ## English
 
-**Hooshi** brings Claude, GPT, Gemini and Grok into VS Code for Persian-speaking developers, billed either from your **Hooshi subscription** (sign in through the browser) or pay-as-you-go with a **Hooshi API key** (`hk-…`).
+**Hooshi** brings Claude, GPT and Gemini into VS Code for Persian-speaking developers, billed either from your **Hooshi subscription** (sign in through the browser) or pay-as-you-go with a **Hooshi API key** (`hk-…`).
 
 **New in 0.2**
 

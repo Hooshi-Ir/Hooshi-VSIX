@@ -9,9 +9,6 @@ export const PROVIDER_NAMES: Record<string, string> = {
   openai: "OpenAI",
   anthropic: "Anthropic (Claude)",
   gemini: "Google Gemini",
-  xai: "xAI (Grok)",
-  perplexity: "Perplexity",
-  openrouter: "OpenRouter",
 };
 
 /** Model catalog + selected model + account/credit info, shared by chat, commands and status bar. */
