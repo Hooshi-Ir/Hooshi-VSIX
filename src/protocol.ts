@@ -10,7 +10,7 @@ export interface UiMessage {
   /** labels of attached context (files / selection) */
   context?: string[];
   error?: string;
-  errorAction?: "billing" | "signin";
+  errorAction?: "billing" | "signin" | "update";
   /** e.g. "Claude Sonnet 5.5 · ۱٬۲۳۴ تومان" */
   meta?: string;
   pending?: boolean;
@@ -40,9 +40,12 @@ export type Effort = "auto" | "low" | "medium" | "high" | "xhigh";
 
 export interface UiUsage {
   mode: Mode;
-  /** always "تومان" (API wallet) */
+  /** "تومان" (API wallet) or "درخواست" (subscription: amounts are request counts) */
   unit: string;
   days: number;
+  /** subscription (account sign-in): plan name and window percentages */
+  plan?: string;
+  windows?: { fiveHour: { usedPercent: number; resetsAt?: string }; week: { usedPercent: number; resetsAt?: string } };
   /** API wallet balance in Toman */
   balance?: number;
   /** balance is low: show a top-up warning */
@@ -82,7 +85,7 @@ export interface UiState {
   model: string;
   account?: string;
   accountDetail?: string;
-  /** API wallet balance is low */
+  /** API wallet balance is low / a plan window is almost full */
   lowBalance?: boolean;
   conversationId: string;
   messages: UiMessage[];
@@ -116,7 +119,7 @@ export const SLASH_COMMANDS: { name: string; args?: string; description: string 
   { name: "clear", description: "شروع گفتگوی جدید" },
   { name: "model", args: "[نام]", description: "انتخاب مدل" },
   { name: "effort", args: "<auto|low|medium|high|xhigh>", description: "میزان فکر کردن مدل" },
-  { name: "usage", description: "مصرف و موجودی کیف پول API" },
+  { name: "usage", description: "مصرف و سقف پلن / کیف پول API" },
   { name: "mode", args: "<manual|acceptEdits|plan|auto>", description: "حالت کار عامل (دستی، ویرایش خودکار، طرح، خودکار)" },
   { name: "history", description: "گفتگوهای قبلی این پروژه" },
   { name: "attach", description: "پیوست فایل از پروژه" },

@@ -10,7 +10,7 @@ export class StatusBar implements vscode.Disposable {
 
   constructor(private readonly auth: AuthManager, private readonly models: ModelStore) {
     this.model.name = "هوشی — مدل";
-    this.account.name = "هوشی — کیف پول API";
+    this.account.name = "هوشی — اشتراک / کیف پول API";
     this.disposables = [
       this.model,
       this.account,
@@ -38,12 +38,20 @@ export class StatusBar implements vscode.Disposable {
     this.model.show();
     const acc = this.models.account;
     if (acc) {
-      this.account.text = `${acc.low ? "$(warning)" : "$(credit-card)"} ${acc.label}`;
+      const sub = acc.billing === "subscription";
+      this.account.text = `${acc.low ? "$(warning)" : sub ? "$(pulse)" : "$(credit-card)"} ${acc.label}`;
       const tip = new vscode.MarkdownString(undefined, true);
-      tip.appendText(`موجودی کیف پول API: ${acc.label}\n`);
-      if (acc.low) tip.appendMarkdown("\n$(warning) **موجودی کم است.** برای ادامهٔ استفاده، کیف پول API را شارژ کنید.\n");
-      tip.appendText(`\n${this.auth.mode === "apikey" ? "کلید API" : "حساب هوشی"} · هزینه با قیمت API از کیف پول کم می‌شود.\n`);
-      tip.appendMarkdown(`\n[شارژ کیف پول API](${billingUrl()}) · [به‌روزرسانی](command:hooshi.refreshAccount)`);
+      if (sub) {
+        tip.appendText(`${acc.detail ?? acc.label}\n`);
+        if (acc.low) tip.appendMarkdown("\n$(warning) **سقف مصرف پلن نزدیک به پر شدن است.**\n");
+        tip.appendText("\nحساب هوشی · مصرف از اشتراک (همان سقف‌های وب‌اپ).\n");
+        tip.appendMarkdown(`\n[ارتقای پلن](${billingUrl("account")}) · [به‌روزرسانی](command:hooshi.refreshAccount)`);
+      } else {
+        tip.appendText(`موجودی کیف پول API: ${acc.label}\n`);
+        if (acc.low) tip.appendMarkdown("\n$(warning) **موجودی کم است.** برای ادامهٔ استفاده، کیف پول API را شارژ کنید.\n");
+        tip.appendText("\nکلید API · هزینه با قیمت API از کیف پول کم می‌شود.\n");
+        tip.appendMarkdown(`\n[شارژ کیف پول API](${billingUrl("apikey")}) · [به‌روزرسانی](command:hooshi.refreshAccount)`);
+      }
       tip.isTrusted = { enabledCommands: ["hooshi.refreshAccount"] };
       this.account.tooltip = tip;
       this.account.backgroundColor = acc.low ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;

@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { AccountInfo, HooshiError, ModelInfo, walletAccount } from "./api";
+import { AccountInfo, ChatResult, HooshiError, ModelInfo, parsePlanUsage, subscriptionAccount, walletAccount } from "./api";
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
 
@@ -11,7 +11,7 @@ export const PROVIDER_NAMES: Record<string, string> = {
   gemini: "Google Gemini",
 };
 
-/** Model catalog + selected model + API wallet info, shared by chat, commands and status bar. */
+/** Model catalog + selected model + plan usage / API wallet info, shared by chat, commands and status bar. */
 export class ModelStore implements vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<void>();
   readonly onDidChange = this.emitter.event;
@@ -70,12 +70,17 @@ export class ModelStore implements vscode.Disposable {
     this.emitter.fire();
   }
 
-  /** Update the wallet balance reported with a chat response (no extra request). */
-  updateBalance(balance: number | undefined): void {
-    if (balance == null || !Number.isFinite(balance) || !this.account) return;
-    const low = this.account.low && balance <= this.account.balance ? true : balance <= 0;
-    this.account = walletAccount(balance, low, this.account.userName);
-    this.emitter.fire();
+  /** Update plan windows / wallet balance from a chat response's metadata (no extra request). */
+  updateFromMeta(meta: ChatResult["meta"]): void {
+    if (!meta || !this.account) return;
+    if (meta.usage && this.account.billing === "subscription") {
+      this.account = subscriptionAccount(this.account.plan, parsePlanUsage(meta.usage), this.account.userName);
+      this.emitter.fire();
+    } else if (meta.balance != null && Number.isFinite(meta.balance) && this.account.billing === "wallet") {
+      const low = this.account.low && meta.balance <= (this.account.balance ?? 0) ? true : meta.balance <= 0;
+      this.account = walletAccount(meta.balance, low, this.account.userName);
+      this.emitter.fire();
+    }
   }
 
   async refreshAccount(): Promise<void> {
@@ -90,7 +95,7 @@ export class ModelStore implements vscode.Disposable {
     this.emitter.fire();
   }
 
-  /** QuickPick grouped by provider, with each model's API price in Toman. */
+  /** QuickPick grouped by provider: API price in Toman (API key) or plan availability (account). */
   async pick(title = "انتخاب مدل هوشی"): Promise<string | undefined> {
     if (!this.models.length) await this.refresh();
     if (!this.models.length) {
@@ -107,7 +112,7 @@ export class ModelStore implements vscode.Disposable {
       }
       items.push({
         label: `${m.id === this.current ? "$(check) " : m.allowed ? "" : "$(lock) "}${m.name}`,
-        description: m.allowed ? m.hint : "در دسترس نیست",
+        description: m.hint ?? (m.allowed ? undefined : "در دسترس نیست"),
         detail: m.id,
         id: m.id,
         allowed: m.allowed,
@@ -116,7 +121,13 @@ export class ModelStore implements vscode.Disposable {
     const choice = await vscode.window.showQuickPick(items, { title, matchOnDetail: true, placeHolder: "نام مدل را جستجو کنید…" });
     if (!choice?.id) return undefined;
     if (!choice.allowed) {
-      void vscode.window.showWarningMessage(`«${choice.label.replace("$(lock) ", "")}» در حال حاضر در دسترس نیست؛ مدل دیگری انتخاب کنید.`);
+      const name = choice.label.replace("$(lock) ", "");
+      if (this.auth.mode === "account") {
+        const up = await vscode.window.showWarningMessage(`«${name}» در پلن فعلی شما نیست.`, "ارتقای پلن");
+        if (up) void vscode.env.openExternal(vscode.Uri.parse(billingUrl("account")));
+      } else {
+        void vscode.window.showWarningMessage(`«${name}» در حال حاضر در دسترس نیست؛ مدل دیگری انتخاب کنید.`);
+      }
       return undefined;
     }
     return choice.id;
@@ -142,8 +153,12 @@ export async function showHooshiError(e: unknown, auth: AuthManager): Promise<vo
   if ((e as Error)?.name === "AbortError") return;
   const err = e instanceof HooshiError ? e : new HooshiError((e as Error)?.message ?? String(e));
   if (err.action === "billing") {
-    const b = await vscode.window.showErrorMessage(err.message, "شارژ کیف پول API");
-    if (b) void vscode.env.openExternal(vscode.Uri.parse(billingUrl()));
+    const mode = auth.mode ?? "account";
+    const b = await vscode.window.showErrorMessage(err.message, mode === "apikey" ? "شارژ کیف پول API" : "ارتقای پلن");
+    if (b) void vscode.env.openExternal(vscode.Uri.parse(billingUrl(mode)));
+  } else if (err.action === "update") {
+    const b = await vscode.window.showErrorMessage(err.message, "به‌روزرسانی افزونه");
+    if (b) void vscode.commands.executeCommand("workbench.extensions.search", "@id:hooshi.hooshi-ai");
   } else if (err.action === "signin" && err.code === "not_signed_in") {
     const b = await vscode.window.showErrorMessage(err.message, "ورود با حساب هوشی", "کلید API");
     if (b === "ورود با حساب هوشی") await auth.signInWithAccount();

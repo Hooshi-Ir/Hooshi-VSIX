@@ -1,9 +1,34 @@
 // Normalizes /api/ide/usage and /v1/usage + /v1/balance into one view model. Pure.
 import type { UiUsage } from "./protocol";
 
+export interface UsageWindow {
+  /** 0–100 */
+  usedPercent: number;
+  /** ISO time the window frees up (null when nothing was used) */
+  resetsAt?: string;
+}
+
+export interface PlanUsage {
+  fiveHour: UsageWindow;
+  week: UsageWindow;
+}
+
+type RawWindow = { used_percent?: number; resets_at?: string | null } | null | undefined;
+export type RawPlanUsage = { five_hour?: RawWindow; week?: RawWindow } | null | undefined;
+
+export function parsePlanUsage(u: RawPlanUsage): PlanUsage | undefined {
+  if (!u) return undefined;
+  const w = (x: RawWindow): UsageWindow => ({ usedPercent: Math.max(0, Math.min(100, Number(x?.used_percent ?? 0) || 0)), resetsAt: x?.resets_at ?? undefined });
+  return { fiveHour: w(u.five_hour), week: w(u.week) };
+}
+
+
 export interface IdeUsageResponse {
   days?: number;
+  /** "subscription" (0.4+) or "api_wallet" (servers before it) */
   billing?: string;
+  plan?: { name?: string } | null;
+  usage?: RawPlanUsage;
   wallet?: { balance?: number };
   low_balance?: boolean;
   totals?: { requests?: number; input_tokens?: number; output_tokens?: number; cost?: number };
@@ -58,6 +83,20 @@ function aggregate(rows: Row[], days: number, today?: Date): Pick<UiUsage, "dail
 }
 
 export function normalizeIdeUsage(r: IdeUsageResponse, days: number, today?: Date): UiUsage {
+  if (r.billing === "subscription") {
+    // the subscription is never shown in money: the chart and table count requests
+    const agg = aggregate((r.data ?? []).map((x) => ({ ...x, amount: x.requests ?? 0 })), r.days ?? days, today);
+    const windows = parsePlanUsage(r.usage);
+    return {
+      mode: "account",
+      unit: "درخواست",
+      days: r.days ?? days,
+      plan: r.plan?.name,
+      windows,
+      low: !!windows && Math.max(windows.fiveHour.usedPercent, windows.week.usedPercent) >= 90,
+      ...agg,
+    };
+  }
   const agg = aggregate((r.data ?? []).map((x) => ({ ...x, amount: x.cost ?? 0 })), r.days ?? days, today);
   const t = r.totals;
   const balance = r.wallet?.balance;

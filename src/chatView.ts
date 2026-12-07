@@ -372,7 +372,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         await this.auth.signInWithApiKey();
         return this.models.refresh();
       case "openBilling":
-        void vscode.env.openExternal(vscode.Uri.parse(billingUrl()));
+        void vscode.env.openExternal(vscode.Uri.parse(billingUrl(this.auth.mode)));
         return;
       case "openLink":
         if (/^https?:\/\//i.test(m.href)) void vscode.env.openExternal(vscode.Uri.parse(m.href));
@@ -528,7 +528,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   private sessionLabel(): string | undefined {
     const s = this.session;
     if (!s.requests) return undefined;
-    return `این نشست: ${formatCost(s.cost, s.currency)}`;
+    if (s.cost) return `این نشست: ${formatCost(s.cost, s.currency)}`;
+    return `این نشست: ${fa(s.requests)} درخواست`;
   }
 
   private addCost(meta: ChatResult["meta"]): void {
@@ -537,7 +538,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       this.session.cost += meta.cost;
       this.session.currency = meta.currency ?? this.session.currency;
     }
-    if (meta?.balance != null) this.models.updateBalance(meta.balance);
+    this.models.updateFromMeta(meta);
   }
 
   // ------------------------------------------------------------------ chat

@@ -51,7 +51,7 @@ export function activate(ctx: vscode.ExtensionContext): void {
       const cfg = vscode.workspace.getConfiguration("hooshi");
       const next = !cfg.get<boolean>("inlineCompletions.enabled");
       await cfg.update("inlineCompletions.enabled", next, vscode.ConfigurationTarget.Global);
-      void vscode.window.showInformationMessage(next ? "تکمیل خودکار هوشی روشن شد (هزینهٔ هر پیشنهاد از کیف پول API کم می‌شود)." : "تکمیل خودکار هوشی خاموش شد.");
+      void vscode.window.showInformationMessage(next ? auth.mode === "apikey" ? "تکمیل خودکار هوشی روشن شد (هزینهٔ هر پیشنهاد از کیف پول API کم می‌شود)." : "تکمیل خودکار هوشی روشن شد (از سقف مصرف اشتراک شما کم می‌کند)." : "تکمیل خودکار هوشی خاموش شد.");
     }),
   );
   registerEditorCommands(ctx, chat);

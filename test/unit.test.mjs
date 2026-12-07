@@ -281,7 +281,7 @@ test("usage normalization: device login (API wallet) and API key", () => {
   assert.equal(normalizeV1Usage({}, { balance: 500, min_required: 1000 }, 7, today).low, true);
 });
 
-test("IDE models: Toman price per 1M tokens, no plan wording", () => {
+test("IDE models: Toman price per 1M tokens; plan-blocked models say so", () => {
   const { parseIdeModels, paymentMessage, walletAccount } = require("../out-test/api.js");
   const models = parseIdeModels({
     data: [
@@ -293,13 +293,50 @@ test("IDE models: Toman price per 1M tokens, no plan wording", () => {
   assert.equal(models[0].price.cachedInput, 60000);
   assert.ok(models[0].hint.includes("۶۰۰٬۰۰۰") && models[0].hint.includes("۲٬۴۰۰٬۰۰۰") && models[0].hint.includes("تومان"));
   assert.equal(models[1].allowed, false);
-  assert.equal(models[1].hint, undefined);
+  assert.equal(models[1].hint, "در پلن شما نیست");
   const msg = paymentMessage("insufficient_balance");
   assert.ok(msg.includes("کیف پول API") && msg.includes("console/billing"));
   assert.ok(!/اعتبار|پلن|اشتراک/.test(msg));
   const acc = walletAccount(123456, true);
   assert.ok(acc.label.includes("۱۲۳٬۴۵۶") && acc.label.includes("تومان"));
   assert.equal(acc.low, true);
+  assert.equal(acc.billing, "wallet");
+});
+
+test("subscription: plan windows, 402 plan codes, revoked sessions", () => {
+  const { subscriptionAccount, parsePlanUsage, paymentMessage, revokedMessage, untilText, PLAN_CODES } = require("../out-test/api.js");
+  const usage = parsePlanUsage({ five_hour: { used_percent: 92.5, resets_at: new Date(Date.now() + 130 * 60000).toISOString() }, week: { used_percent: 140 } });
+  assert.equal(usage.fiveHour.usedPercent, 92.5);
+  assert.equal(usage.week.usedPercent, 100); // clamped
+  const acc = subscriptionAccount("پلاس", usage, "Sara");
+  assert.equal(acc.billing, "subscription");
+  assert.equal(acc.low, true);
+  assert.ok(acc.label.startsWith("پلاس"));
+  assert.ok(acc.detail.includes("سقف ۵ ساعته") && acc.detail.includes("سقف هفتگی"));
+  assert.ok(!/تومان|\$/.test(acc.detail)); // money is never shown for the subscription
+  assert.equal(untilText(new Date(Date.now() + 130 * 60000).toISOString()), "۲ ساعت و ۱۰ دقیقه");
+  assert.ok(PLAN_CODES.includes("limit_5h"));
+  assert.equal(paymentMessage("limit_5h", "پیام سرور"), "پیام سرور");
+  assert.ok(paymentMessage("limit_week").includes("هفتگی"));
+  assert.ok(revokedMessage("account", "device_mismatch").includes("دستگاه دیگری"));
+  assert.ok(revokedMessage("apikey").includes("کلید API"));
+});
+
+test("IDE usage on the subscription counts requests, never money", () => {
+  const { normalizeIdeUsage } = require("../out-test/usage.js");
+  const today = new Date("2026-12-07T10:00:00Z");
+  const u = normalizeIdeUsage({
+    billing: "subscription", days: 3, plan: { name: "مکس" },
+    usage: { five_hour: { used_percent: 10, resets_at: null }, week: { used_percent: 95, resets_at: "2026-12-10T10:00:00Z" } },
+    data: [{ date: "2026-12-07", model: "anthropic/x", kind: "chat", requests: 4, input_tokens: 100, output_tokens: 50 }],
+  }, 3, today);
+  assert.equal(u.unit, "درخواست");
+  assert.equal(u.plan, "مکس");
+  assert.equal(u.low, true);
+  assert.equal(u.windows.week.usedPercent, 95);
+  assert.equal(u.totals.amount, 4);
+  assert.equal(u.balance, undefined);
+  assert.equal(u.daily.length, 3);
 });
 
 test("tools: list/read/search/edit errors/run_command against a temp workspace", async () => {
@@ -342,5 +379,39 @@ test("tools: list/read/search/edit errors/run_command against a temp workspace",
     assert.equal(toolDefinitions(true).length, 7);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("account requests carry device headers; a 401 refreshes once, a revoked session does not", async () => {
+  const { HooshiClient } = require("../out-test/api.js");
+  const realFetch = globalThis.fetch;
+  let token = "old";
+  let refreshed = 0;
+  const unauthorized = [];
+  const seen = [];
+  const client = new HooshiClient({
+    credential: async () => ({ mode: "account", token }),
+    refresh: async () => { refreshed++; token = "new"; return true; },
+    onUnauthorized: (mode, code) => unauthorized.push(code),
+    deviceId: "dev-123",
+  });
+  try {
+    globalThis.fetch = async (url, init) => {
+      seen.push(init.headers);
+      if (init.headers.Authorization === "Bearer old") return new Response(JSON.stringify({ message: "Unauthenticated." }), { status: 401 });
+      return new Response(JSON.stringify({ user: { name: "S" }, plan: { name: "پلاس" }, usage: { five_hour: { used_percent: 5 }, week: { used_percent: 1 } } }), { status: 200 });
+    };
+    const acc = await client.account("account");
+    assert.equal(acc.plan, "پلاس");
+    assert.equal(refreshed, 1);
+    assert.equal(seen[0]["X-Hooshi-Device"], "dev-123");
+    assert.match(seen[0]["X-Hooshi-Client"], /^vscode\//);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: "device_mismatch", message: "x" } }), { status: 401 });
+    await assert.rejects(client.account("account"), (e) => e.status === 401 && e.code === "device_mismatch");
+    assert.equal(refreshed, 1); // no refresh for a revoked session
+    assert.deepEqual(unauthorized, ["device_mismatch"]);
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });

@@ -266,3 +266,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 .pop-slash .menu-item { padding: 4px 8px; }
 .pop-slash .menu-text { flex-direction: row; align-items: baseline; gap: 12px; }
 .pop-slash .menu-label { font-family: var(--vscode-editor-font-family); min-width: 6.5em; text-align: left !important; }
+.bar { height: 8px; border-radius: 4px; margin-top: 6px; background: var(--vscode-panel-border, #8884); overflow: hidden; direction: rtl; }
+.bar-fill { height: 100%; background: var(--brand); }
+.bar-fill.low { background: var(--vscode-errorForeground, #f14c4c); }
+.window + .window { margin-top: 8px; }
