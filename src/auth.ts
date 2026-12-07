@@ -5,9 +5,9 @@ import { billingUrl, config } from "./config";
 
 const MODE_KEY = "hooshi.mode";
 const USER_KEY = "hooshi.userName";
-const SECRET: Record<Mode, string> = { subscription: "hooshi.ideToken", apikey: "hooshi.apiKey" };
+const SECRET: Record<Mode, string> = { account: "hooshi.ideToken", apikey: "hooshi.apiKey" };
 
-/** Holds the active connection (subscription token or API key). Secrets live only in SecretStorage. */
+/** Holds the active connection (device-login token or API key). Secrets live only in SecretStorage. */
 export class AuthManager implements vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<void>();
   readonly onDidChange = this.emitter.event;
@@ -29,7 +29,9 @@ export class AuthManager implements vscode.Disposable {
   }
 
   get mode(): Mode | undefined {
-    return this.ctx.globalState.get<Mode>(MODE_KEY);
+    const m = this.ctx.globalState.get<string>(MODE_KEY);
+    // versions before 0.3.0 stored the device-login mode as "subscription"
+    return m === "subscription" ? "account" : (m as Mode | undefined);
   }
 
   get userName(): string | undefined {
@@ -56,9 +58,9 @@ export class AuthManager implements vscode.Disposable {
     this.emitter.fire();
   }
 
-  // ------------------------------------------------------------------ subscription (device flow)
+  // ------------------------------------------------------------------ Hooshi account (device flow, billed from the API wallet)
 
-  async signInWithSubscription(): Promise<boolean> {
+  async signInWithAccount(): Promise<boolean> {
     let start;
     try {
       start = await this.client.startDevice(`VS Code — ${os.hostname()}`);
@@ -85,7 +87,7 @@ export class AuthManager implements vscode.Disposable {
           if (cancel.isCancellationRequested) return "cancelled" as const;
           const r = await this.client.pollDevice(start.device_code);
           if (r.token) {
-            await this.setCredential("subscription", r.token, r.userName);
+            await this.setCredential("account", r.token, r.userName);
             return "ok" as const;
           }
           if (r.error === "slow_down") interval += 5000;
@@ -108,7 +110,7 @@ export class AuthManager implements vscode.Disposable {
     }
     if (result !== "cancelled") {
       const again = await vscode.window.showWarningMessage(messages[result], "تلاش دوباره");
-      if (again) return this.signInWithSubscription();
+      if (again) return this.signInWithAccount();
     }
     return false;
   }
@@ -130,7 +132,7 @@ export class AuthManager implements vscode.Disposable {
       await this.setCredential("apikey", key.trim());
       if (b.balance < b.minRequired || b.balance <= 0) {
         const open = await vscode.window.showWarningMessage("کلید ذخیره شد، ولی موجودی کیف پول API کافی نیست.", "شارژ کیف پول");
-        if (open) void vscode.env.openExternal(vscode.Uri.parse(billingUrl("apikey")));
+        if (open) void vscode.env.openExternal(vscode.Uri.parse(billingUrl()));
       } else {
         void vscode.window.showInformationMessage(`کلید API ذخیره شد. موجودی: ${Math.round(b.balance).toLocaleString("fa-IR")} تومان`);
       }
@@ -140,7 +142,7 @@ export class AuthManager implements vscode.Disposable {
         // valid key, empty wallet
         await this.setCredential("apikey", key.trim());
         const open = await vscode.window.showWarningMessage("کلید ذخیره شد، ولی موجودی کیف پول API کافی نیست.", "شارژ کیف پول");
-        if (open) void vscode.env.openExternal(vscode.Uri.parse(billingUrl("apikey")));
+        if (open) void vscode.env.openExternal(vscode.Uri.parse(billingUrl()));
         return true;
       }
       void vscode.window.showErrorMessage((e as Error).message);
@@ -152,7 +154,7 @@ export class AuthManager implements vscode.Disposable {
 
   async signOut(silent = false): Promise<void> {
     const mode = this.mode;
-    if (mode === "subscription") await this.client.logout();
+    if (mode === "account") await this.client.logout();
     for (const k of Object.values(SECRET)) await this.ctx.secrets.delete(k);
     await this.ctx.globalState.update(MODE_KEY, undefined);
     await this.ctx.globalState.update(USER_KEY, undefined);
@@ -164,13 +166,13 @@ export class AuthManager implements vscode.Disposable {
   async switchMode(): Promise<void> {
     const pick = await vscode.window.showQuickPick(
       [
-        { label: "$(account) ورود با اشتراک هوشی", description: "مصرف از اعتبار پلن ماهانه", mode: "subscription" as Mode },
-        { label: "$(key) استفاده با کلید API", description: "پرداخت به‌ازای مصرف از کیف پول API", mode: "apikey" as Mode },
+        { label: "$(account) ورود با حساب هوشی", description: "پرداخت به‌ازای مصرف از کیف پول API", mode: "account" as Mode },
+        { label: "$(key) استفاده با کلید API", description: "پرداخت به‌ازای مصرف از کیف پول API (کلید hk-…)", mode: "apikey" as Mode },
       ],
       { title: "روش اتصال به هوشی" },
     );
     if (!pick) return;
-    if (pick.mode === "subscription") await this.signInWithSubscription();
+    if (pick.mode === "account") await this.signInWithAccount();
     else await this.signInWithApiKey();
   }
 
@@ -182,7 +184,7 @@ export class AuthManager implements vscode.Disposable {
       mode === "apikey" ? "کلید API هوشی نامعتبر است." : "اتصال VS Code به حساب هوشی لغو شده یا منقضی شده است.",
       mode === "apikey" ? "وارد کردن کلید جدید" : "ورود دوباره",
     );
-    if (choice) await (mode === "apikey" ? this.signInWithApiKey() : this.signInWithSubscription());
+    if (choice) await (mode === "apikey" ? this.signInWithApiKey() : this.signInWithAccount());
   }
 
   dispose(): void {

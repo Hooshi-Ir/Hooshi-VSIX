@@ -1,8 +1,8 @@
 {
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
-  "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT و Gemini داخل VS Code، با اشتراک هوشی یا کلید API.",
-  "version": "0.2.1",
+  "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT و Gemini داخل VS Code، پرداخت تومانی از کیف پول API با قیمت API.",
+  "version": "0.3.0",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
@@ -63,7 +63,7 @@
     "commands": [
       {
         "command": "hooshi.signIn",
-        "title": "ورود با اشتراک هوشی",
+        "title": "ورود با حساب هوشی",
         "category": "Hooshi",
         "icon": "$(account)"
       },
@@ -81,7 +81,7 @@
       },
       {
         "command": "hooshi.switchMode",
-        "title": "تغییر روش اتصال (اشتراک / کلید API)",
+        "title": "تغییر روش اتصال (حساب هوشی / کلید API)",
         "category": "Hooshi"
       },
       {
@@ -109,7 +109,7 @@
       },
       {
         "command": "hooshi.refreshAccount",
-        "title": "به‌روزرسانی اعتبار و مدل‌ها",
+        "title": "به‌روزرسانی موجودی کیف پول API و مدل‌ها",
         "category": "Hooshi",
         "icon": "$(refresh)"
       },
@@ -195,7 +195,7 @@
       },
       {
         "command": "hooshi.showUsage",
-        "title": "مصرف و اعتبار",
+        "title": "مصرف و کیف پول API",
         "category": "Hooshi",
         "icon": "$(graph)"
       },
@@ -384,7 +384,7 @@
         "hooshi.siteUrl": {
           "type": "string",
           "default": "https://hooshi.ai",
-          "description": "آدرس وب‌سایت هوشی (ورود، خرید اشتراک و شارژ).",
+          "description": "آدرس وب‌سایت هوشی (ورود و شارژ کیف پول API).",
           "order": 2
         },
         "hooshi.defaultModel": {
@@ -424,7 +424,7 @@
         "hooshi.inlineCompletions.enabled": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "تکمیل خودکار کد هنگام تایپ (ghost text). **توجه:** هر پیشنهاد یک درخواست به مدل است و از اعتبار اشتراک یا کیف پول API شما کم می‌کند.",
+          "markdownDescription": "تکمیل خودکار کد هنگام تایپ (ghost text). **توجه:** هر پیشنهاد یک درخواست به مدل است و هزینهٔ آن با قیمت API از کیف پول API شما کم می‌شود.",
           "order": 10
         },
         "hooshi.inlineCompletions.model": {

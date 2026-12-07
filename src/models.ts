@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { AccountInfo, HooshiError, ModelInfo } from "./api";
+import { AccountInfo, HooshiError, ModelInfo, walletAccount } from "./api";
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
 
@@ -11,7 +11,7 @@ export const PROVIDER_NAMES: Record<string, string> = {
   gemini: "Google Gemini",
 };
 
-/** Model catalog + selected model + account/credit info, shared by chat, commands and status bar. */
+/** Model catalog + selected model + API wallet info, shared by chat, commands and status bar. */
 export class ModelStore implements vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<void>();
   readonly onDidChange = this.emitter.event;
@@ -61,12 +61,20 @@ export class ModelStore implements vscode.Disposable {
     } else {
       this.accountError = (account.reason as Error).message;
     }
-    // selected model no longer available or not in plan → first allowed one
+    // selected model no longer available → first allowed one
     const cur = this.models.find((m) => m.id === this.current);
     if (this.models.length && (!cur || !cur.allowed)) {
       const fallback = this.models.find((m) => m.id === config.defaultModel() && m.allowed) ?? this.models.find((m) => m.allowed);
       if (fallback) await this.ctx.globalState.update(MODEL_KEY, fallback.id);
     }
+    this.emitter.fire();
+  }
+
+  /** Update the wallet balance reported with a chat response (no extra request). */
+  updateBalance(balance: number | undefined): void {
+    if (balance == null || !Number.isFinite(balance) || !this.account) return;
+    const low = this.account.low && balance <= this.account.balance ? true : balance <= 0;
+    this.account = walletAccount(balance, low, this.account.userName);
     this.emitter.fire();
   }
 
@@ -82,7 +90,7 @@ export class ModelStore implements vscode.Disposable {
     this.emitter.fire();
   }
 
-  /** QuickPick grouped by provider; disallowed models are shown with an upgrade hint. */
+  /** QuickPick grouped by provider, with each model's API price in Toman. */
   async pick(title = "انتخاب مدل هوشی"): Promise<string | undefined> {
     if (!this.models.length) await this.refresh();
     if (!this.models.length) {
@@ -99,7 +107,7 @@ export class ModelStore implements vscode.Disposable {
       }
       items.push({
         label: `${m.id === this.current ? "$(check) " : m.allowed ? "" : "$(lock) "}${m.name}`,
-        description: m.allowed ? m.hint : "نیازمند ارتقای پلن",
+        description: m.allowed ? m.hint : "در دسترس نیست",
         detail: m.id,
         id: m.id,
         allowed: m.allowed,
@@ -108,8 +116,7 @@ export class ModelStore implements vscode.Disposable {
     const choice = await vscode.window.showQuickPick(items, { title, matchOnDetail: true, placeHolder: "نام مدل را جستجو کنید…" });
     if (!choice?.id) return undefined;
     if (!choice.allowed) {
-      const up = await vscode.window.showWarningMessage(`«${choice.label.replace("$(lock) ", "")}» در پلن فعلی شما نیست.`, "ارتقای پلن");
-      if (up) void vscode.env.openExternal(vscode.Uri.parse(billingUrl("subscription")));
+      void vscode.window.showWarningMessage(`«${choice.label.replace("$(lock) ", "")}» در حال حاضر در دسترس نیست؛ مدل دیگری انتخاب کنید.`);
       return undefined;
     }
     return choice.id;
@@ -135,12 +142,11 @@ export async function showHooshiError(e: unknown, auth: AuthManager): Promise<vo
   if ((e as Error)?.name === "AbortError") return;
   const err = e instanceof HooshiError ? e : new HooshiError((e as Error)?.message ?? String(e));
   if (err.action === "billing") {
-    const mode = auth.mode ?? "subscription";
-    const b = await vscode.window.showErrorMessage(err.message, mode === "subscription" ? "خرید / ارتقای اشتراک" : "شارژ کیف پول");
-    if (b) void vscode.env.openExternal(vscode.Uri.parse(billingUrl(mode)));
+    const b = await vscode.window.showErrorMessage(err.message, "شارژ کیف پول API");
+    if (b) void vscode.env.openExternal(vscode.Uri.parse(billingUrl()));
   } else if (err.action === "signin" && err.code === "not_signed_in") {
-    const b = await vscode.window.showErrorMessage(err.message, "ورود با اشتراک", "کلید API");
-    if (b === "ورود با اشتراک") await auth.signInWithSubscription();
+    const b = await vscode.window.showErrorMessage(err.message, "ورود با حساب هوشی", "کلید API");
+    if (b === "ورود با حساب هوشی") await auth.signInWithAccount();
     else if (b) await auth.signInWithApiKey();
   } else if (err.action !== "signin") {
     void vscode.window.showErrorMessage(err.message);

@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { AuthManager } from "./auth";
-import { config } from "./config";
+import { billingUrl, config } from "./config";
 import { ModelStore } from "./models";
 
 export class StatusBar implements vscode.Disposable {
@@ -10,7 +10,7 @@ export class StatusBar implements vscode.Disposable {
 
   constructor(private readonly auth: AuthManager, private readonly models: ModelStore) {
     this.model.name = "هوشی — مدل";
-    this.account.name = "هوشی — اعتبار";
+    this.account.name = "هوشی — کیف پول API";
     this.disposables = [
       this.model,
       this.account,
@@ -36,9 +36,17 @@ export class StatusBar implements vscode.Disposable {
     this.model.tooltip = `مدل فعلی: ${this.models.current}\nبرای تغییر کلیک کنید.${inline ? "\nتکمیل خودکار روشن است." : ""}`;
     this.model.command = "hooshi.selectModel";
     this.model.show();
-    if (this.models.account) {
-      this.account.text = `$(credit-card) ${this.models.account.label}`;
-      this.account.tooltip = `${this.models.account.detail ?? ""}\n${this.auth.mode === "apikey" ? "کلید API" : "اشتراک هوشی"} · کلیک برای به‌روزرسانی`;
+    const acc = this.models.account;
+    if (acc) {
+      this.account.text = `${acc.low ? "$(warning)" : "$(credit-card)"} ${acc.label}`;
+      const tip = new vscode.MarkdownString(undefined, true);
+      tip.appendText(`موجودی کیف پول API: ${acc.label}\n`);
+      if (acc.low) tip.appendMarkdown("\n$(warning) **موجودی کم است.** برای ادامهٔ استفاده، کیف پول API را شارژ کنید.\n");
+      tip.appendText(`\n${this.auth.mode === "apikey" ? "کلید API" : "حساب هوشی"} · هزینه با قیمت API از کیف پول کم می‌شود.\n`);
+      tip.appendMarkdown(`\n[شارژ کیف پول API](${billingUrl()}) · [به‌روزرسانی](command:hooshi.refreshAccount)`);
+      tip.isTrusted = { enabledCommands: ["hooshi.refreshAccount"] };
+      this.account.tooltip = tip;
+      this.account.backgroundColor = acc.low ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;
       this.account.command = "hooshi.refreshAccount";
       this.account.show();
     } else {

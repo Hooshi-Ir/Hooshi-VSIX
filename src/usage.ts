@@ -3,11 +3,11 @@ import type { UiUsage } from "./protocol";
 
 export interface IdeUsageResponse {
   days?: number;
-  plan?: { slug?: string; name?: string };
-  credits?: { total?: number; used?: number; remaining?: number };
-  ends_at?: string;
-  totals?: { requests?: number; input_tokens?: number; output_tokens?: number; credits?: number };
-  data?: { date: string; model: string; kind?: string; requests?: number; input_tokens?: number; output_tokens?: number; credits?: number }[];
+  billing?: string;
+  wallet?: { balance?: number };
+  low_balance?: boolean;
+  totals?: { requests?: number; input_tokens?: number; output_tokens?: number; cost?: number };
+  data?: { date: string; model: string; kind?: string; requests?: number; input_tokens?: number; output_tokens?: number; cost?: number }[];
 }
 
 export interface V1UsageResponse {
@@ -58,17 +58,17 @@ function aggregate(rows: Row[], days: number, today?: Date): Pick<UiUsage, "dail
 }
 
 export function normalizeIdeUsage(r: IdeUsageResponse, days: number, today?: Date): UiUsage {
-  const agg = aggregate((r.data ?? []).map((x) => ({ ...x, amount: x.credits ?? 0 })), r.days ?? days, today);
+  const agg = aggregate((r.data ?? []).map((x) => ({ ...x, amount: x.cost ?? 0 })), r.days ?? days, today);
   const t = r.totals;
+  const balance = r.wallet?.balance;
   return {
-    mode: "subscription",
-    unit: "اعتبار",
+    mode: "account",
+    unit: "تومان",
     days: r.days ?? days,
-    plan: r.plan?.name ?? r.plan?.slug,
-    credits: r.credits ? { total: r.credits.total ?? 0, used: r.credits.used ?? 0, remaining: r.credits.remaining ?? 0 } : undefined,
-    endsAt: r.ends_at,
+    balance,
+    low: r.low_balance ?? (balance != null && balance <= 0),
     ...agg,
-    totals: t ? { requests: t.requests ?? agg.totals.requests, inputTokens: t.input_tokens ?? agg.totals.inputTokens, outputTokens: t.output_tokens ?? agg.totals.outputTokens, amount: t.credits ?? agg.totals.amount } : agg.totals,
+    totals: t ? { requests: t.requests ?? agg.totals.requests, inputTokens: t.input_tokens ?? agg.totals.inputTokens, outputTokens: t.output_tokens ?? agg.totals.outputTokens, amount: t.cost ?? agg.totals.amount } : agg.totals,
   };
 }
 
@@ -78,7 +78,7 @@ export function normalizeV1Usage(r: V1UsageResponse, balance: { balance?: number
     unit: "تومان",
     days,
     balance: balance?.balance,
-    minRequired: balance?.min_required,
+    low: balance?.balance != null && (balance.balance <= 0 || (balance.min_required != null && balance.balance < balance.min_required)),
     ...aggregate((r.data ?? []).map((x) => ({ ...x, amount: x.cost ?? 0 })), days, today),
   };
 }

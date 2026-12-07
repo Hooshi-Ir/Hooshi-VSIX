@@ -168,7 +168,7 @@ function render(): void {
 }
 
 function signInScreen(): HTMLElement {
-  const btn1 = h("button", { class: "primary" }, "ورود با اشتراک هوشی");
+  const btn1 = h("button", { class: "primary" }, "ورود با حساب هوشی");
   btn1.onclick = () => send({ type: "signIn" });
   const btn2 = h("button", { class: "secondary" }, "استفاده با کلید API");
   btn2.onclick = () => send({ type: "useApiKey" });
@@ -178,9 +178,10 @@ function signInScreen(): HTMLElement {
     h("div", { class: "logo" }, "هوشی"),
     h("p", {}, "دستیار کدنویسی هوشی: Claude، GPT و Gemini داخل VS Code."),
     btn1,
-    h("p", { class: "hint" }, "مصرف از اعتبار پلن ماهانهٔ شما. در مرورگر وارد هوشی می‌شوید و اتصال را تأیید می‌کنید."),
+    h("p", { class: "hint" }, "در مرورگر وارد هوشی می‌شوید و اتصال را تأیید می‌کنید."),
     btn2,
-    h("p", { class: "hint" }, "پرداخت به‌ازای مصرف از کیف پول API (کلید hk-…)."),
+    h("p", { class: "hint" }, "با کلید API (hk-…) از کنسول توسعه‌دهندگان."),
+    h("p", { class: "hint" }, "در هر دو روش، هزینه با قیمت API و به تومان از کیف پول API شما کم می‌شود (اشتراک ماهانه در VS Code قابل استفاده نیست)."),
   );
 }
 
@@ -235,7 +236,7 @@ function topBar(): HTMLElement {
   bar.append(
     iconButton(
       "chart",
-      "مصرف و اعتبار",
+      "مصرف و کیف پول API",
       () => {
         showUsage = !showUsage;
         showHistory = false;
@@ -310,7 +311,7 @@ function usagePanel(): HTMLElement {
     send({ type: "loadUsage" });
     render();
   };
-  box.append(h("div", { class: "section-title row" }, h("span", {}, "مصرف و اعتبار"), h("span", { class: "spacer" }), refresh, close));
+  box.append(h("div", { class: "section-title row" }, h("span", {}, "مصرف و کیف پول API"), h("span", { class: "spacer" }), refresh, close));
   if (usage.loading && !usage.data) {
     box.append(h("p", { class: "hint" }, "در حال دریافت…"));
     return box;
@@ -322,35 +323,30 @@ function usagePanel(): HTMLElement {
   const u = usage.data;
   if (!u) return box;
   const unit = u.unit;
-  if (u.credits) {
-    const pct = u.credits.total ? Math.max(0, Math.min(100, (u.credits.remaining / u.credits.total) * 100)) : 0;
+  if (u.balance != null) {
+    const charge = h("button", { class: "link" }, "شارژ کیف پول API");
+    charge.onclick = () => send({ type: "openBilling" });
     box.append(
       h("div", { class: "card" },
-        h("div", { class: "row" }, h("strong", {}, `پلن ${u.plan ?? "—"}`), h("span", { class: "spacer" }), u.endsAt ? h("span", { class: "hint inline" }, `تا ${new Date(u.endsAt).toLocaleDateString("fa-IR")}`) : undefined),
-        h("div", { class: "bar", title: `${fa(pct)}٪ باقی‌مانده` }, h("div", { class: `bar-fill${pct < 15 ? " low" : ""}`, style: `width:${pct.toFixed(1)}%` })),
-        h("div", { class: "hint inline" }, `${fa(u.credits.remaining)} از ${fa(u.credits.total)} اعتبار باقی‌مانده (${fa(u.credits.used)} مصرف‌شده)`),
+        h("div", { class: "row" }, h("strong", {}, `موجودی کیف پول API: ${fa(u.balance)} تومان`), h("span", { class: "spacer" }), charge),
+        u.low ? h("div", { class: "hint inline warn" }, "⚠️ موجودی کیف پول API کم است؛ برای ادامهٔ استفاده آن را شارژ کنید.") : undefined,
+        h("div", { class: "hint inline" }, "هزینهٔ هر درخواست با قیمت API به تومان از کیف پول API کم می‌شود."),
       ),
     );
-  }
-  if (u.balance != null) {
-    const low = u.minRequired != null && u.balance < u.minRequired;
-    const charge = h("button", { class: "link" }, "شارژ کیف پول");
-    charge.onclick = () => send({ type: "openBilling" });
-    box.append(h("div", { class: "card" }, h("div", { class: "row" }, h("strong", {}, `موجودی کیف پول API: ${fa(u.balance)} تومان`), h("span", { class: "spacer" }), charge), low ? h("div", { class: "hint inline warn" }, "موجودی کمتر از حداقل لازم برای درخواست است.") : undefined));
   }
   box.append(
     h("div", { class: "stats" },
       stat("درخواست", fa(u.totals.requests)),
       stat("توکن ورودی", fa(u.totals.inputTokens)),
       stat("توکن خروجی", fa(u.totals.outputTokens)),
-      stat(unit === "تومان" ? "هزینه (تومان)" : "اعتبار", fa(u.totals.amount, unit === "تومان" ? 0 : 1)),
+      stat(`هزینه (${unit})`, fa(u.totals.amount)),
     ),
   );
   box.append(h("div", { class: "section-title" }, `${fa(u.days)} روز گذشته`), dailyChart(u));
   if (u.byModel.length) {
     const table = h("table", { class: "models-table" }, h("thead", {}, h("tr", {}, h("th", {}, "مدل"), h("th", {}, "درخواست"), h("th", {}, "توکن ورودی/خروجی"), h("th", {}, unit))));
     const body = h("tbody");
-    for (const m of u.byModel) body.append(h("tr", {}, h("td", { dir: "ltr", class: "model" }, m.model.split("/").pop() ?? m.model), h("td", {}, fa(m.requests)), h("td", {}, `${fa(m.inputTokens)} / ${fa(m.outputTokens)}`), h("td", {}, fa(m.amount, unit === "تومان" ? 0 : 1))));
+    for (const m of u.byModel) body.append(h("tr", {}, h("td", { dir: "ltr", class: "model" }, m.model.split("/").pop() ?? m.model), h("td", {}, fa(m.requests)), h("td", {}, `${fa(m.inputTokens)} / ${fa(m.outputTokens)}`), h("td", {}, fa(m.amount))));
     table.append(body);
     box.append(h("div", { class: "section-title" }, "به تفکیک مدل"), table);
   } else {
@@ -409,7 +405,7 @@ function dailyChart(u: UiUsage): HTMLElement {
   }
   const wrap = h("div", { class: "chart-wrap" });
   wrap.append(svg);
-  wrap.append(h("div", { class: "hint inline" }, `بیشترین مصرف روزانه: ${fa(max, 1)} ${u.unit}`));
+  wrap.append(h("div", { class: "hint inline" }, `بیشترین مصرف روزانه: ${fa(max)} ${u.unit}`));
   return wrap;
 }
 
@@ -464,7 +460,7 @@ function messageBody(m: UiMessage, last: boolean): HTMLElement {
   if (m.error) {
     const err = h("div", { class: "error", dir: "rtl" }, h("span", {}, `⚠️ ${m.error}`));
     if (m.errorAction === "billing") {
-      const b = h("button", { class: "link" }, "خرید / شارژ اعتبار");
+      const b = h("button", { class: "link" }, "شارژ کیف پول API");
       b.onclick = () => send({ type: "openBilling" });
       err.append(b);
     } else if (m.errorAction === "signin") {
@@ -781,7 +777,7 @@ function modelItems(s: UiState): HTMLElement[] {
     }
     const ctx = m.contextWindow ? `زمینه ${m.contextWindow >= 1_000_000 ? `${fa(m.contextWindow / 1_000_000, 1)}M` : `${fa(Math.round(m.contextWindow / 1000))}K`}` : undefined;
     const caps = [m.tools ? "عامل" : "فقط چت", m.reasoning ? "فکر" : undefined].filter(Boolean).join("، ");
-    const desc = m.allowed ? [m.hint, ctx, caps].filter(Boolean).join(" · ") : "نیازمند ارتقای پلن";
+    const desc = [m.allowed ? m.hint : "در دسترس نیست", ctx, caps].filter(Boolean).join(" · ");
     items.push(
       menuItem({
         icon: m.allowed ? undefined : "lock",
@@ -889,12 +885,16 @@ function footer(s: UiState): HTMLElement {
   );
   const compact = h("button", { class: "link", title: "خلاصه کردن تاریخچه برای آزاد کردن زمینه (/compact)", disabled: s.busy || s.compacting || s.messages.length < 5 }, "فشرده‌سازی");
   compact.onclick = () => send({ type: "compact" });
-  const acc = h("button", { class: "link", title: s.accountDetail ?? "" }, s.account ? `${s.mode === "apikey" ? "کیف API" : "اعتبار"}: ${s.account}` : "");
+  const acc = h(
+    "button",
+    { class: s.lowBalance ? "link warn" : "link", title: `${s.accountDetail ?? ""}\nکلیک: شارژ کیف پول API` },
+    s.account ? `${s.lowBalance ? "⚠️ " : ""}کیف API: ${s.account}` : "",
+  );
   acc.onclick = () => send({ type: "openBilling" });
   return h(
     "div",
     { class: "footer", dir: "rtl" },
-    h("span", {}, s.mode === "apikey" ? "🔑 کلید API" : `👤 ${s.userName ?? "اشتراک هوشی"}`),
+    h("span", {}, s.mode === "apikey" ? "🔑 کلید API" : `👤 ${s.userName ?? "حساب هوشی"}`),
     meter,
     compact,
     h("span", { class: "spacer" }),

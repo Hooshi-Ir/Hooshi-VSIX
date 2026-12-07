@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { HooshiError } from "./api";
+import { BALANCE_CODES, HooshiError } from "./api";
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
 import { relPath } from "./prompts";
@@ -67,12 +67,14 @@ export class InlineProvider implements vscode.InlineCompletionItemProvider {
     } catch (e) {
       if ((e as Error).name === "AbortError") return undefined;
       this.log.appendLine(`[inline] ${(e as Error).message}`);
-      if (e instanceof HooshiError && (e.status === 402 || e.status === 401 || e.status === 403)) {
-        this.pausedUntil = Date.now() + 10 * 60_000; // don't hammer the API while out of credits
+      const noBalance = e instanceof HooshiError && (e.status === 402 || (!!e.code && BALANCE_CODES.includes(e.code)));
+      if (e instanceof HooshiError && (noBalance || e.status === 401 || e.status === 403)) {
+        this.pausedUntil = Date.now() + 10 * 60_000; // don't hammer the API while the wallet is empty
         if (!this.warned) {
           this.warned = true;
-          const b = await vscode.window.showWarningMessage(`تکمیل خودکار هوشی متوقف شد: ${e.message}`, "خرید اعتبار", "خاموش کردن تکمیل خودکار");
-          if (b === "خرید اعتبار") void vscode.env.openExternal(vscode.Uri.parse(billingUrl(this.auth.mode ?? "subscription")));
+          const topUp = "شارژ کیف پول API";
+          const b = await vscode.window.showWarningMessage(`تکمیل خودکار هوشی متوقف شد: ${e.message}`, ...(noBalance ? [topUp] : []), "خاموش کردن تکمیل خودکار");
+          if (b === topUp) void vscode.env.openExternal(vscode.Uri.parse(billingUrl()));
           if (b === "خاموش کردن تکمیل خودکار") await vscode.workspace.getConfiguration("hooshi").update("inlineCompletions.enabled", false, vscode.ConfigurationTarget.Global);
         }
       } else if (e instanceof HooshiError && e.status === 429) {

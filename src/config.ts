@@ -26,6 +26,7 @@ export const config = {
   },
 };
 
-export function billingUrl(mode: "subscription" | "apikey"): string {
-  return config.siteUrl() + (mode === "subscription" ? "/app/billing" : "/console/billing");
+/** API wallet top-up page (both connection modes are billed from the API wallet). */
+export function billingUrl(): string {
+  return config.siteUrl() + "/console/billing";
 }

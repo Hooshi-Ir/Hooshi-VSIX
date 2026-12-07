@@ -5,7 +5,8 @@ import { readSse } from "./sse";
 import { IdeUsageResponse, normalizeIdeUsage, normalizeV1Usage, V1UsageResponse } from "./usage";
 import { ToolCall, ToolCallAccumulator, ToolCallDelta } from "./toolCalls";
 
-export type Mode = "subscription" | "apikey";
+/** "account" = device login (VS Code token), "apikey" = hk-… key. Both are billed from the user's API wallet. */
+export type Mode = "account" | "apikey";
 
 export interface Credential {
   mode: Mode;
@@ -16,20 +17,51 @@ export interface ModelInfo {
   id: string;
   name: string;
   provider: string;
+  /** every model is allowed under API-wallet billing; kept for forward compatibility */
   allowed: boolean;
-  tier?: string;
   contextWindow?: number;
   maxOutput?: number;
   capabilities: string[];
-  /** short price/credit hint for pickers */
+  /** API price in Toman per 1M tokens (or per unit) */
+  price?: ModelPrice;
+  /** short price hint for pickers */
   hint?: string;
+}
+
+export interface ModelPrice {
+  unit: string;
+  input?: number;
+  output?: number;
+  cachedInput?: number;
 }
 
 export interface AccountInfo {
   userName?: string;
+  /** API wallet balance in Toman */
+  balance: number;
+  /** balance is below the minimum needed for a request */
+  low: boolean;
   /** compact text for status bar / footer */
   label: string;
   detail?: string;
+}
+
+/** Build AccountInfo from an API wallet balance. */
+export function walletAccount(balance: number, low: boolean, userName?: string): AccountInfo {
+  return {
+    userName,
+    balance,
+    low,
+    label: `${fa(balance)} تومان`,
+    detail: `موجودی کیف پول API: ${fa(balance)} تومان${low ? " — موجودی کم است؛ کیف پول API را شارژ کنید." : ""}`,
+  };
+}
+
+/** "۶۰۰٬۰۰۰ / ۲٬۴۰۰٬۰۰۰ تومان در هر ۱M توکن" (input / output). */
+export function priceHint(p?: ModelPrice): string | undefined {
+  if (!p || !Number.isFinite(p.input) || !Number.isFinite(p.output)) return undefined;
+  const per = !p.unit || p.unit === "1M_tokens" ? "در هر ۱M توکن (ورودی / خروجی)" : `به‌ازای هر ${p.unit}`;
+  return `${fa(p.input!)} / ${fa(p.output!)} تومان ${per}`;
 }
 
 export type { ToolCall } from "./toolCalls";
@@ -52,7 +84,7 @@ export interface ChatOptions {
   temperature?: number;
   stop?: string[];
   signal?: AbortSignal;
-  /** "completion" = inline suggestion: not counted against the plan's daily message limit */
+  /** "completion" = inline suggestion (reported separately in usage) */
   purpose?: "completion";
   tools?: ToolDefinition[];
   toolChoice?: "auto" | "none";
@@ -63,8 +95,8 @@ export interface ChatOptions {
 export interface ChatResult {
   content: string;
   reasoning: string;
-  /** Hooshi billing metadata from the final chunk (credits or cost) */
-  meta?: { model?: string; credits?: number; cost?: number; currency?: string };
+  /** Hooshi billing metadata from the final chunk: cost in Toman and the wallet balance after it */
+  meta?: { model?: string; cost?: number; currency?: string; balance?: number };
   finishReason?: string;
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
   toolCalls: ToolCall[];
@@ -78,6 +110,11 @@ export interface Delta {
 }
 
 /** Error with a user-facing Persian message. */
+export const TOP_UP_MESSAGE = "موجودی کیف پول API شما کافی نیست. برای ادامه، کیف پول API را از hooshi.ai/console/billing شارژ کنید.";
+
+/** Error codes that mean "the API wallet needs a top-up". */
+export const BALANCE_CODES = ["insufficient_balance", "insufficient_quota"];
+
 export class HooshiError extends Error {
   constructor(
     message: string,
@@ -181,15 +218,7 @@ export class HooshiClient {
       );
     }
     if (res.status === 402) {
-      const msgs: Record<string, string> = {
-        credits_exhausted: "اعتبار ماهانهٔ اشتراک شما تمام شده است.",
-        model_not_in_plan: "این مدل در پلن فعلی شما نیست. پلن را ارتقا دهید یا مدل دیگری انتخاب کنید.",
-        daily_limit: "سقف پیام روزانهٔ پلن شما پر شده است.",
-        no_subscription: "اشتراک فعالی ندارید.",
-        insufficient_quota: "موجودی کیف پول API کافی نیست. کیف پول را شارژ کنید.",
-        spend_limit_reached: "سقف هزینهٔ ماهانهٔ این کلید API پر شده است.",
-      };
-      return new HooshiError((code && msgs[code]) || serverMsg || "اعتبار کافی نیست.", 402, code, "billing");
+      return new HooshiError(paymentMessage(code, serverMsg), 402, code ?? "insufficient_balance", "billing");
     }
     if (res.status === 403) return new HooshiError(serverMsg || "دسترسی به این مدل یا قابلیت مجاز نیست.", 403, code);
     if (res.status === 404) return new HooshiError(serverMsg || "مدل یا سرویس درخواستی پیدا نشد.", 404, code);
@@ -205,35 +234,25 @@ export class HooshiClient {
   // ------------------------------------------------------------------ endpoints
 
   async listModels(mode: Mode): Promise<ModelInfo[]> {
-    if (mode === "subscription") {
-      type Row = { id: string; name: string; provider: string; tier?: string; allowed: boolean; context_window?: number; max_output?: number; capabilities?: string[]; credits_per_message?: number };
-      const { data } = await this.json<{ data: Row[] }>("/api/ide/models");
-      return data.map((m) => ({
-        id: m.id, name: m.name, provider: m.provider || m.id.split("/")[0], allowed: m.allowed !== false, tier: m.tier,
-        contextWindow: m.context_window, maxOutput: m.max_output, capabilities: m.capabilities ?? [],
-        hint: m.credits_per_message != null ? `≈ ${m.credits_per_message.toLocaleString("fa-IR")} اعتبار / پیام` : undefined,
-      }));
+    if (mode === "account") {
+      return parseIdeModels(await this.json<IdeModels>("/api/ide/models"));
     }
     return parseV1Models(await this.json<V1Models>("/v1/models", { auth: false }));
   }
 
   async account(mode: Mode): Promise<AccountInfo> {
-    if (mode === "subscription") {
-      const me = await this.json<{ user?: { name?: string }; plan?: { name?: string }; credits?: { total?: number; used?: number; remaining?: number }; ends_at?: string }>("/api/ide/me");
-      const remaining = me.credits?.remaining ?? 0;
-      return {
-        userName: me.user?.name,
-        label: `${fa(remaining)} اعتبار`,
-        detail: `پلن ${me.plan?.name ?? "—"} · ${fa(remaining)} از ${fa(me.credits?.total ?? 0)} اعتبار باقی‌مانده`,
-      };
+    if (mode === "account") {
+      const me = await this.json<{ user?: { name?: string }; wallet?: { balance?: number }; low_balance?: boolean }>("/api/ide/me");
+      const balance = Number(me.wallet?.balance ?? 0);
+      return walletAccount(balance, me.low_balance ?? balance <= 0, me.user?.name);
     }
-    const b = await this.json<{ balance: number }>("/v1/balance");
-    return { label: `${fa(b.balance)} تومان`, detail: `موجودی کیف پول API: ${fa(b.balance)} تومان` };
+    const b = await this.json<{ balance: number; min_required?: number }>("/v1/balance");
+    return walletAccount(b.balance, b.balance <= 0 || (b.min_required != null && b.balance < b.min_required));
   }
 
-  /** Usage of the last `days` days: subscription credits, or API-key spend + wallet balance. */
+  /** Usage of the last `days` days: spend in Toman + API wallet balance (both modes). */
   async usage(mode: Mode, days = 14): Promise<UiUsage> {
-    if (mode === "subscription") return normalizeIdeUsage(await this.json<IdeUsageResponse>(`/api/ide/usage?days=${days}`), days);
+    if (mode === "account") return normalizeIdeUsage(await this.json<IdeUsageResponse>(`/api/ide/usage?days=${days}`), days);
     const [u, b] = await Promise.all([this.json<V1UsageResponse>(`/v1/usage?days=${days}`), this.json<{ balance?: number; min_required?: number }>("/v1/balance").catch(() => undefined)]);
     return normalizeV1Usage(u, b, days);
   }
@@ -247,7 +266,7 @@ export class HooshiClient {
   }
 
   private chatPath(mode: Mode): string {
-    return mode === "subscription" ? "/api/ide/chat/completions" : "/v1/chat/completions";
+    return mode === "account" ? "/api/ide/chat/completions" : "/v1/chat/completions";
   }
 
   private purposeHeaders(o: ChatOptions): Record<string, string> {
@@ -285,8 +304,9 @@ export class HooshiClient {
         }
         if (chunk.error) {
           const code = String(chunk.error.code ?? chunk.error.type ?? "");
-          const billing = ["credits_exhausted", "model_not_in_plan", "daily_limit", "insufficient_quota"].includes(code);
-          throw new HooshiError(chunk.error.message || "خطا در دریافت پاسخ از مدل.", typeof chunk.error.code === "number" ? chunk.error.code : billing ? 402 : 502, code, billing ? "billing" : undefined);
+          const billing = BALANCE_CODES.includes(code) || code === "spend_limit_reached";
+          const message = billing ? paymentMessage(code, chunk.error.message) : chunk.error.message || "خطا در دریافت پاسخ از مدل.";
+          throw new HooshiError(message, typeof chunk.error.code === "number" ? chunk.error.code : billing ? 402 : 502, code, billing ? "billing" : undefined);
         }
         if (chunk.hooshi) out.meta = chunk.hooshi;
         if (chunk.usage) out.usage = chunk.usage;
@@ -377,6 +397,45 @@ interface StreamChunk {
   usage?: ChatResult["usage"];
 }
 
+/** Persian message for a 402 / billing error. */
+export function paymentMessage(code: string | undefined, serverMsg?: string): string {
+  if (code === "spend_limit_reached") return "سقف هزینهٔ ماهانهٔ این کلید API پر شده است.";
+  if (!code || BALANCE_CODES.includes(code)) return TOP_UP_MESSAGE;
+  return serverMsg || TOP_UP_MESSAGE;
+}
+
+export interface IdeModels {
+  data: {
+    id: string; name: string; provider?: string; provider_name?: string; allowed?: boolean;
+    context_window?: number; max_output?: number; capabilities?: string[];
+    price?: { unit?: string; input?: number; output?: number; cached_input?: number };
+  }[];
+}
+
+export function parseIdeModels(r: IdeModels): ModelInfo[] {
+  return (r.data ?? []).map((m) => {
+    const price: ModelPrice | undefined = m.price
+      ? { unit: m.price.unit ?? "1M_tokens", input: num(m.price.input), output: num(m.price.output), cachedInput: num(m.price.cached_input) }
+      : undefined;
+    return {
+      id: m.id,
+      name: m.name || m.id,
+      provider: m.provider || m.id.split("/")[0],
+      allowed: m.allowed !== false,
+      contextWindow: m.context_window,
+      maxOutput: m.max_output,
+      capabilities: m.capabilities ?? [],
+      price,
+      hint: priceHint(price),
+    };
+  });
+}
+
+function num(v: unknown): number | undefined {
+  const n = Number(v);
+  return v != null && Number.isFinite(n) ? n : undefined;
+}
+
 export interface V1Models {
   data: { id: string; name?: string; type?: string; owned_by?: string; context_window?: number; max_output_tokens?: number; capabilities?: string[]; pricing?: Record<string, unknown> }[];
 }
@@ -386,8 +445,9 @@ export function parseV1Models(r: V1Models): ModelInfo[] {
     .filter((m) => (m.type ?? "chat") === "chat")
     .map((m) => {
       const p = m.pricing ?? {};
-      const input = Number(p.input ?? p.input_per_1m ?? NaN);
-      const output = Number(p.output ?? p.output_per_1m ?? NaN);
+      const input = num(p.input ?? p.input_per_1m);
+      const output = num(p.output ?? p.output_per_1m);
+      const price: ModelPrice | undefined = input != null && output != null ? { unit: "1M_tokens", input, output, cachedInput: num(p.cached_input) } : undefined;
       return {
         id: m.id,
         name: m.name ?? m.id,
@@ -396,7 +456,8 @@ export function parseV1Models(r: V1Models): ModelInfo[] {
         contextWindow: m.context_window,
         maxOutput: m.max_output_tokens,
         capabilities: m.capabilities ?? [],
-        hint: Number.isFinite(input) && Number.isFinite(output) ? `${fa(input)} / ${fa(output)} تومان در هر ۱M توکن` : undefined,
+        price,
+        hint: priceHint(price),
       };
     });
 }

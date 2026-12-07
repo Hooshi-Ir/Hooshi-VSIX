@@ -1,6 +1,7 @@
 // Messages exchanged between the extension host and the chat webview (no vscode imports here).
 
-export type Mode = "subscription" | "apikey";
+/** "account" = device login, "apikey" = hk-… key; both billed from the API wallet */
+export type Mode = "account" | "apikey";
 
 export interface UiMessage {
   role: "user" | "assistant";
@@ -10,7 +11,7 @@ export interface UiMessage {
   context?: string[];
   error?: string;
   errorAction?: "billing" | "signin";
-  /** e.g. "Claude Sonnet 5.5 · ۳٫۲ اعتبار" */
+  /** e.g. "Claude Sonnet 5.5 · ۱٬۲۳۴ تومان" */
   meta?: string;
   pending?: boolean;
   /** agent tool calls made in this round */
@@ -39,14 +40,13 @@ export type Effort = "auto" | "low" | "medium" | "high" | "xhigh";
 
 export interface UiUsage {
   mode: Mode;
-  /** "اعتبار" or "تومان" */
+  /** always "تومان" (API wallet) */
   unit: string;
   days: number;
-  plan?: string;
-  credits?: { total: number; used: number; remaining: number };
-  endsAt?: string;
+  /** API wallet balance in Toman */
   balance?: number;
-  minRequired?: number;
+  /** balance is low: show a top-up warning */
+  low?: boolean;
   totals: { requests: number; inputTokens: number; outputTokens: number; amount: number };
   daily: { date: string; amount: number; requests: number }[];
   byModel: { model: string; requests: number; inputTokens: number; outputTokens: number; amount: number }[];
@@ -82,6 +82,8 @@ export interface UiState {
   model: string;
   account?: string;
   accountDetail?: string;
+  /** API wallet balance is low */
+  lowBalance?: boolean;
   conversationId: string;
   messages: UiMessage[];
   busy: boolean;
@@ -104,7 +106,7 @@ export interface UiState {
   };
   permissionMode: PermissionMode;
   context: { used: number; window: number; level: "ok" | "warn" | "full" };
-  /** running credits / cost of this VS Code session */
+  /** running cost (Toman) of this VS Code session */
   session?: string;
   compacting: boolean;
 }
@@ -114,7 +116,7 @@ export const SLASH_COMMANDS: { name: string; args?: string; description: string 
   { name: "clear", description: "شروع گفتگوی جدید" },
   { name: "model", args: "[نام]", description: "انتخاب مدل" },
   { name: "effort", args: "<auto|low|medium|high|xhigh>", description: "میزان فکر کردن مدل" },
-  { name: "usage", description: "مصرف و اعتبار" },
+  { name: "usage", description: "مصرف و موجودی کیف پول API" },
   { name: "mode", args: "<manual|acceptEdits|plan|auto>", description: "حالت کار عامل (دستی، ویرایش خودکار، طرح، خودکار)" },
   { name: "history", description: "گفتگوهای قبلی این پروژه" },
   { name: "attach", description: "پیوست فایل از پروژه" },

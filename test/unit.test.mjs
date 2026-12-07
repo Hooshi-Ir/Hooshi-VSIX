@@ -252,27 +252,54 @@ test("effort mapping", () => {
   assert.equal(ctxm.parseEffort("nope"), undefined);
 });
 
-test("usage normalization: subscription and API key", () => {
+test("usage normalization: device login (API wallet) and API key", () => {
   const { normalizeIdeUsage, normalizeV1Usage } = require("../out-test/usage.js");
   const today = new Date("2026-12-04T10:00:00Z");
   const u = normalizeIdeUsage({
-    days: 3, plan: { slug: "pro", name: "Pro" }, credits: { total: 1000, used: 250, remaining: 750 },
-    totals: { requests: 3, input_tokens: 30, output_tokens: 15, credits: 6 },
+    days: 3, billing: "api_wallet", wallet: { balance: 750 },
+    totals: { requests: 3, input_tokens: 30, output_tokens: 15, cost: 6 },
     data: [
-      { date: "2026-12-03", model: "a/x", kind: "chat", requests: 2, input_tokens: 20, output_tokens: 10, credits: 5 },
-      { date: "2026-12-04", model: "b/y", kind: "completion", requests: 1, input_tokens: 10, output_tokens: 5, credits: 1 },
+      { date: "2026-12-03", model: "a/x", kind: "chat", requests: 2, input_tokens: 20, output_tokens: 10, cost: 5 },
+      { date: "2026-12-04", model: "b/y", kind: "completion", requests: 1, input_tokens: 10, output_tokens: 5, cost: 1 },
     ],
   }, 14, today);
   assert.deepEqual(u.daily.map((d) => d.date), ["2026-12-02", "2026-12-03", "2026-12-04"]);
   assert.deepEqual(u.daily.map((d) => d.amount), [0, 5, 1]);
   assert.equal(u.byModel[0].model, "a/x");
   assert.equal(u.totals.amount, 6);
-  assert.equal(u.credits.remaining, 750);
+  assert.equal(u.balance, 750);
+  assert.equal(u.unit, "تومان");
+  assert.equal(u.mode, "account");
+  assert.equal(u.low, false);
+  assert.equal(normalizeIdeUsage({ wallet: { balance: 0 } }, 7, today).low, true);
   const v = normalizeV1Usage({ currency: "IRT", data: [{ date: "2026-12-04", model: "a/x", requests: 1, cost: 120 }] }, { balance: 5000, min_required: 1000 }, 7, today);
   assert.equal(v.daily.length, 7);
   assert.equal(v.totals.amount, 120);
   assert.equal(v.balance, 5000);
   assert.equal(v.unit, "تومان");
+  assert.equal(v.low, false);
+  assert.equal(normalizeV1Usage({}, { balance: 500, min_required: 1000 }, 7, today).low, true);
+});
+
+test("IDE models: Toman price per 1M tokens, no plan wording", () => {
+  const { parseIdeModels, paymentMessage, walletAccount } = require("../out-test/api.js");
+  const models = parseIdeModels({
+    data: [
+      { id: "openai/gpt-x", name: "GPT X", provider: "openai", allowed: true, capabilities: ["tools"], price: { unit: "1M_tokens", input: 600000, output: 2400000, cached_input: 60000 } },
+      { id: "anthropic/c", name: "C", provider: "anthropic", allowed: false },
+    ],
+  });
+  assert.equal(models[0].price.input, 600000);
+  assert.equal(models[0].price.cachedInput, 60000);
+  assert.ok(models[0].hint.includes("۶۰۰٬۰۰۰") && models[0].hint.includes("۲٬۴۰۰٬۰۰۰") && models[0].hint.includes("تومان"));
+  assert.equal(models[1].allowed, false);
+  assert.equal(models[1].hint, undefined);
+  const msg = paymentMessage("insufficient_balance");
+  assert.ok(msg.includes("کیف پول API") && msg.includes("console/billing"));
+  assert.ok(!/اعتبار|پلن|اشتراک/.test(msg));
+  const acc = walletAccount(123456, true);
+  assert.ok(acc.label.includes("۱۲۳٬۴۵۶") && acc.label.includes("تومان"));
+  assert.equal(acc.low, true);
 });
 
 test("tools: list/read/search/edit errors/run_command against a temp workspace", async () => {

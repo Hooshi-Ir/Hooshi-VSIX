@@ -14,10 +14,12 @@
 
 دو راه برای وصل شدن دارید (از نوار کناری هوشی یا دستور `Hooshi: تغییر روش اتصال`):
 
-| روش | هزینه | چطور |
-|---|---|---|
-| **اشتراک هوشی** | از اعتبار پلن ماهانهٔ شما | «ورود با اشتراک هوشی» را بزنید؛ مرورگر باز می‌شود، وارد هوشی شوید و اتصال را تأیید کنید. |
-| **کلید API** | پرداخت به‌ازای مصرف از کیف پول API | کلیدی که با `hk-` شروع می‌شود را از [کنسول توسعه‌دهندگان](https://hooshi.ai/console/keys) بسازید و وارد کنید. |
+| روش | چطور |
+|---|---|
+| **حساب هوشی** | «ورود با حساب هوشی» را بزنید؛ مرورگر باز می‌شود، وارد هوشی شوید و اتصال را تأیید کنید. |
+| **کلید API** | کلیدی که با `hk-` شروع می‌شود را از [کنسول توسعه‌دهندگان](https://hooshi.ai/console/keys) بسازید و وارد کنید. |
+
+**هزینه:** در هر دو روش، مصرف با **قیمت API** و به **تومان** از **کیف پول API** شما کم می‌شود. اشتراک ماهانهٔ هوشی (پنل چت) در VS Code قابل استفاده نیست. کیف پول API را از [hooshi.ai/console/billing](https://hooshi.ai/console/billing) شارژ کنید. قیمت هر مدل (ورودی / خروجی به‌ازای هر یک میلیون توکن) در انتخاب‌گر مدل دیده می‌شود.
 
 کلید و توکن فقط در حافظهٔ امن VS Code (SecretStorage) ذخیره می‌شوند.
 
@@ -27,7 +29,7 @@
 - **میزان فکر کردن (Effort)**: برای مدل‌های استدلالی، کنار انتخاب مدل بین «خودکار / کم / متوسط / زیاد / خیلی زیاد» انتخاب کنید.
 - **مدیریت زمینه**: نشانگر پرشدن پنجرهٔ زمینهٔ مدل در پایین چت (هشدار بالای ۸۰٪)، دکمهٔ 🗜 و دستور `/compact [تمرکز]` برای خلاصه کردن گفتگوهای طولانی (چهار پیام آخر عیناً حفظ می‌شوند).
 - **دستورهای اسلش** در جعبهٔ پیام: `/compact`، `/clear`، `/model`، `/effort <level>`، `/usage`.
-- **مصرف و اعتبار**: دکمهٔ 📊 یا دستور `Hooshi: مصرف و اعتبار` — اعتبار باقی‌مانده، نمودار مصرف روزانه و جدول مصرف هر مدل؛ در پایین چت هزینهٔ همین نشست نمایش داده می‌شود.
+- **مصرف و کیف پول API**: دکمهٔ 📊 یا دستور `Hooshi: مصرف و کیف پول API` — موجودی کیف پول API، نمودار هزینهٔ روزانه (تومان) و جدول مصرف هر مدل؛ در پایین چت هزینهٔ همین نشست به تومان نمایش داده می‌شود.
 - **چت در تب ویرایشگر**: دستور `Hooshi: باز کردن در تب ویرایشگر` (`Ctrl+Alt+Shift+H`) همان گفتگو را کنار کدتان باز می‌کند؛ نوار کناری و تب یک گفتگوی مشترک دارند و تب پس از بارگذاری دوبارهٔ پنجره بازیابی می‌شود.
 - **عیب‌یابی شبکه**: در خطای اتصال، علت دقیق (مثل `UND_ERR_CONNECT_TIMEOUT`، `ECONNRESET`، `ENOTFOUND` یا خطای گواهی SSL) با توضیح فارسی نشان داده می‌شود و جزئیات در Output ← Hooshi ثبت می‌شود. اگر درخواست قطعاً به سرور نرسیده باشد، یک بار خودکار تکرار می‌شود.
 - **چت در نوار کناری**: پاسخ زنده، Markdown و رنگ‌آمیزی کد، انتخاب مدل، دکمهٔ توقف، تاریخچهٔ گفتگوهای هر پروژه.
@@ -36,8 +38,8 @@
 - **منوی راست‌کلیک ← هوشی**: توضیح کد، بازنویسی، یافتن و رفع باگ، نوشتن تست، مستندسازی، بهینه‌سازی.
 - **ویرایش با دستور** (`Ctrl+I` / `Cmd+I`): بنویسید چه تغییری می‌خواهید؛ نتیجه به‌صورت diff نمایش داده می‌شود.
 - **پیام کامیت**: دکمهٔ ✨ در بخش Source Control از روی تغییرات stage‌شده پیام Conventional Commit می‌سازد.
-- **تکمیل خودکار کد** (ghost text): به‌طور پیش‌فرض خاموش است چون هر پیشنهاد از اعتبار شما کم می‌کند.
-- **نوار وضعیت**: مدل فعلی و اعتبار باقی‌مانده / موجودی کیف پول.
+- **تکمیل خودکار کد** (ghost text): به‌طور پیش‌فرض خاموش است چون هزینهٔ هر پیشنهاد از کیف پول API کم می‌شود. اگر موجودی تمام شود، تکمیل خودکار موقتاً متوقف می‌شود.
+- **نوار وضعیت**: مدل فعلی و موجودی کیف پول API به تومان، با هشدار موجودی کم و لینک «شارژ کیف پول API».
 
 ### ابزارهای عامل و ایمنی
 
@@ -90,12 +92,12 @@ VS Code به افزونه‌ها اجازه نمی‌دهد مستقیماً د�
 | `hooshi.showReasoning` | `true` | نمایش «روند فکر کردن» مدل |
 | `hooshi.autoCompact` | `false` | خلاصه‌سازی خودکار تاریخچه بالای ۸۵٪ پنجرهٔ زمینه |
 | `hooshi.showEditorTitleButton` | `true` | دکمهٔ «باز کردن در تب» در نوار عنوان ویرایشگر |
-| `hooshi.inlineCompletions.enabled` | `false` | تکمیل خودکار (مصرف اعتبار دارد) |
+| `hooshi.inlineCompletions.enabled` | `false` | تکمیل خودکار (هزینه از کیف پول API) |
 | `hooshi.inlineCompletions.model` | `anthropic/claude-haiku-5-5` | مدل سریع برای تکمیل خودکار |
 | `hooshi.inlineCompletions.debounceMs` | `400` | مکث پیش از درخواست پیشنهاد |
 | `hooshi.inlineCompletions.maxTokens` | `128` | طول هر پیشنهاد |
 | `hooshi.apiBaseUrl` | `https://api.hooshi.ai` | آدرس API |
-| `hooshi.siteUrl` | `https://hooshi.ai` | آدرس سایت (ورود، خرید اعتبار) |
+| `hooshi.siteUrl` | `https://hooshi.ai` | آدرس سایت (ورود، شارژ کیف پول API) |
 
 ## حریم خصوصی
 
@@ -107,7 +109,9 @@ VS Code به افزونه‌ها اجازه نمی‌دهد مستقیماً د�
 
 ## English
 
-**Hooshi** brings Claude, GPT and Gemini into VS Code for Persian-speaking developers, billed either from your **Hooshi subscription** (sign in through the browser) or pay-as-you-go with a **Hooshi API key** (`hk-…`).
+**Hooshi** brings Claude, GPT and Gemini into VS Code for Persian-speaking developers, billed pay-as-you-go in Toman at API prices from your **Hooshi API wallet**. Connect either by signing in with your Hooshi account through the browser or with a **Hooshi API key** (`hk-…`); both use the API wallet (Hooshi chat subscriptions cannot be used from the extension). Top up at [hooshi.ai/console/billing](https://hooshi.ai/console/billing).
+
+**New in 0.3**: the extension is billed from the API wallet at API prices instead of subscription credits; the model picker shows Toman prices per 1M tokens (input / output); the status bar shows the wallet balance with a low-balance warning.
 
 **New in 0.2**
 
@@ -115,7 +119,7 @@ VS Code به افزونه‌ها اجازه نمی‌دهد مستقیماً د�
 - **Effort** selector (Auto/Low/Medium/High/Extra-high) for reasoning models, sent as `reasoning_effort`; `hooshi.showReasoning` hides thinking text.
 - **Context meter** (warns above 80%), **Compact** button and `/compact [focus]` (summarises older turns, keeps the last 4 messages); optional `hooshi.autoCompact` at 85%.
 - **Slash commands**: `/compact`, `/clear`, `/model`, `/effort <level>`, `/usage`.
-- **Usage view** (`Hooshi: مصرف و اعتبار`): remaining credits / wallet balance, daily chart, per-model table; session cost in the footer.
+- **Usage view** (`Hooshi: مصرف و کیف پول API`): API wallet balance, daily cost chart (Toman), per-model table; session cost in the footer.
 - **Chat in an editor tab** (`Hooshi: باز کردن در تب ویرایشگر`, `Ctrl+Alt+Shift+H`), sharing one conversation with the sidebar and restored after reload. To put Hooshi in the **secondary side bar**, drag its Activity Bar icon there (VS Code does not let extensions contribute to it directly).
 - **Network diagnostics**: connection errors name the cause (`UND_ERR_CONNECT_TIMEOUT`, `ECONNRESET`, `ENOTFOUND`, TLS certificate errors…) with a Persian explanation, details go to the *Hooshi* output channel, and a request is retried once only when it certainly never reached the server.
 

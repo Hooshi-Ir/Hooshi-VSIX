@@ -61,6 +61,8 @@ interface Host {
 }
 
 const fa = (n: number, digits = 0) => n.toLocaleString("fa-IR", { maximumFractionDigits: digits });
+/** Toman cost from the API wallet; small amounts keep two decimals. */
+const formatCost = (cost: number, currency?: string) => `${fa(cost, cost < 10 ? 2 : 0)} ${currency === "IRT" || !currency ? "تومان" : currency}`;
 const HOOSHI_KEY_RE = /hk-[A-Za-z0-9_-]{16,}/g;
 
 /**
@@ -85,7 +87,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   private stateTimer?: NodeJS.Timeout;
   /** pending approvals of tool steps, by step id */
   private readonly approvals = new Map<string, { kind: "edit" | "command" | "secret"; settle: (d: "accept" | "reject" | "always") => void }>();
-  private session = { credits: 0, cost: 0, currency: "", requests: 0 };
+  private session = { cost: 0, currency: "", requests: 0 };
 
   constructor(
     private readonly ctx: vscode.ExtensionContext,
@@ -217,6 +219,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       model: this.models.current,
       account: this.models.account?.label,
       accountDetail: this.models.account?.detail ?? this.models.accountError,
+      lowBalance: this.models.account?.low,
       conversationId: this.conversation.id,
       messages: this.conversation.messages.map(({ apiContent: _a, toolCalls: _c, toolResults: _r, ...m }) => m),
       busy: !!this.abort,
@@ -354,8 +357,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       case "setModel": {
         const info = this.models.models.find((x) => x.id === m.id);
         if (info && !info.allowed) {
-          const up = await vscode.window.showWarningMessage(`«${info.name}» در پلن فعلی شما نیست.`, "ارتقای پلن");
-          if (up) void vscode.env.openExternal(vscode.Uri.parse(billingUrl("subscription")));
+          void vscode.window.showWarningMessage(`«${info.name}» در حال حاضر در دسترس نیست؛ مدل دیگری انتخاب کنید.`);
           await this.pushState();
           return;
         }
@@ -364,13 +366,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       case "pickModel":
         return this.models.selectInteractive();
       case "signIn":
-        await this.auth.signInWithSubscription();
+        await this.auth.signInWithAccount();
         return this.models.refresh();
       case "useApiKey":
         await this.auth.signInWithApiKey();
         return this.models.refresh();
       case "openBilling":
-        void vscode.env.openExternal(vscode.Uri.parse(billingUrl(this.auth.mode ?? "subscription")));
+        void vscode.env.openExternal(vscode.Uri.parse(billingUrl()));
         return;
       case "openLink":
         if (/^https?:\/\//i.test(m.href)) void vscode.env.openExternal(vscode.Uri.parse(m.href));
@@ -526,18 +528,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   private sessionLabel(): string | undefined {
     const s = this.session;
     if (!s.requests) return undefined;
-    if (s.credits) return `این نشست: ${fa(s.credits, 2)} اعتبار`;
-    if (s.cost) return `این نشست: ${fa(s.cost)} ${s.currency === "IRT" || !s.currency ? "تومان" : s.currency}`;
-    return undefined;
+    return `این نشست: ${formatCost(s.cost, s.currency)}`;
   }
 
   private addCost(meta: ChatResult["meta"]): void {
     this.session.requests++;
-    if (meta?.credits != null) this.session.credits += meta.credits;
     if (meta?.cost != null) {
       this.session.cost += meta.cost;
       this.session.currency = meta.currency ?? this.session.currency;
     }
+    if (meta?.balance != null) this.models.updateBalance(meta.balance);
   }
 
   // ------------------------------------------------------------------ chat
@@ -651,7 +651,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const signal = controller.signal;
     const maxSteps = config.agent.maxSteps();
     const effort = reasoningEffortParam(this.effort, info?.capabilities);
-    const totals = { credits: 0, cost: 0, currency: "", hasCredits: false, hasCost: false };
+    const totals = { cost: 0, currency: "", hasCost: false };
     let rounds = 0;
     let reply: StoredMessage | undefined;
     await this.pushState();
@@ -681,10 +681,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         r.content = result.content || r.content;
         r.reasoning = result.reasoning || r.reasoning;
         this.addCost(result.meta);
-        if (result.meta?.credits != null) {
-          totals.credits += result.meta.credits;
-          totals.hasCredits = true;
-        }
         if (result.meta?.cost != null) {
           totals.cost += result.meta.cost;
           totals.hasCost = true;
@@ -749,7 +745,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         }
       }
       if (reply) {
-        const cost = totals.hasCredits ? `${fa(totals.credits, 2)} اعتبار` : totals.hasCost ? `${fa(totals.cost)} ${totals.currency === "IRT" || !totals.currency ? "تومان" : totals.currency}` : undefined;
+        const cost = totals.hasCost ? formatCost(totals.cost, totals.currency) : undefined;
         reply.meta = [this.models.displayName(model), rounds > 1 ? `${fa(rounds)} مرحله` : undefined, cost].filter(Boolean).join(" · ");
       }
     } catch (e) {
