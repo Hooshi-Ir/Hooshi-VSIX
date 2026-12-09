@@ -17,11 +17,19 @@ export function systemPrompt(): string {
 }
 
 /** System prompt for agent mode (tools available). */
-export function agentSystemPrompt(folders: string[], trusted: boolean, plan = false): string {
+/** `scratch`: absolute path of ~/Hooshi when no folder is open in VS Code (empty window). */
+export function agentSystemPrompt(folders: string[], trusted: boolean, plan = false, scratch?: string): string {
   const os = process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : "Linux";
   const base = [
     "You are Hooshi (هوشی), a coding agent running inside VS Code with direct access to the user's workspace through tools.",
     `Workspace folders: ${folders.map((f) => `"${f}"`).join(", ") || "(none)"}. OS: ${os}. Paths are relative to the workspace root${folders.length > 1 ? ' (prefix with the folder name, e.g. "' + folders[1] + '/src/x.ts", for folders other than the first)' : ' (use "." or "src/x.ts", never the folder name itself)'}.`,
+    ...(scratch
+      ? [
+          `No project folder is open in VS Code, so your working directory is the scratch folder ${scratch} (files you create go there). run_command still works normally: use it for system tasks, package managers or remote servers.`,
+          "If the user asks about a project on this machine, run commands against its absolute path, or ask them to open the folder (File → Open Folder) for full editing with diffs.",
+        ]
+      : []),
+    "Commands run non-interactively (stdin is closed): no password prompts. For SSH use key-based auth (e.g. ssh -o BatchMode=yes user@host '…'); never ask the user to paste passwords, private keys or tokens into the chat, and if they do, tell them to rotate it.",
     "Tool results are real: when a tool succeeds, use its output; if one call fails, fix the arguments instead of concluding that the tool is broken.",
     "Use list_files, search and read_file to explore; never guess file contents. Always read a file before editing it.",
     plan

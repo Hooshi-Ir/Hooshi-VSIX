@@ -1,4 +1,7 @@
 import * as crypto from "crypto";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import * as vscode from "vscode";
 import { ChatMessage, ChatResult, HooshiError, ToolCall } from "./api";
 import { AuthManager } from "./auth";
@@ -514,12 +517,34 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   }
 
   private roots(): WorkspaceRoot[] {
-    return (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === "file").map((f) => ({ name: f.name, fsPath: f.uri.fsPath }));
+    const open = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === "file").map((f) => ({ name: f.name, fsPath: f.uri.fsPath }));
+    return open.length ? open : [ChatViewProvider.scratchRoot()];
+  }
+
+  /** No folder open (empty window): the agent still works, in ~/Hooshi — like a terminal opened in a fresh directory. */
+  static scratchRoot(): WorkspaceRoot {
+    return { name: "Hooshi", fsPath: path.join(os.homedir(), "Hooshi") };
+  }
+
+  /** roots for a tool run; the scratch folder is created only when the agent actually uses it */
+  private toolRoots(): WorkspaceRoot[] {
+    const roots = this.roots();
+    if (this.noFolderOpen) {
+      try {
+        fs.mkdirSync(roots[0].fsPath, { recursive: true });
+      } catch {
+        /* the tool reports the missing folder */
+      }
+    }
+    return roots;
+  }
+
+  private get noFolderOpen(): boolean {
+    return !(vscode.workspace.workspaceFolders ?? []).some((f) => f.uri.scheme === "file");
   }
 
   private agentStatus(): { enabled: boolean; reason?: string; fix?: "openFolder" | "enableAgent" | "pickModel" } {
     if (!config.agent.enabled()) return { enabled: false, reason: "حالت عامل در تنظیمات خاموش است.", fix: "enableAgent" };
-    if (!this.roots().length) return { enabled: false, reason: "هیچ پوشه‌ای در VS Code باز نیست؛ برای دسترسی هوشی به پروژه، پوشهٔ پروژه را باز کنید.", fix: "openFolder" };
     const info = this.models.currentInfo();
     if (info && !info.capabilities.includes("tools")) return { enabled: false, reason: `«${info.name}» از ابزارها پشتیبانی نمی‌کند؛ مدل دیگری انتخاب کنید.`, fix: "pickModel" };
     return { enabled: true };
@@ -606,7 +631,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   }
 
   private systemFor(agent: boolean): string {
-    return agent ? agentSystemPrompt(this.roots().map((r) => r.name), vscode.workspace.isTrusted, this.permissionMode === "plan") : systemPrompt();
+    return agent ? agentSystemPrompt(this.roots().map((r) => r.name), vscode.workspace.isTrusted, this.permissionMode === "plan", this.noFolderOpen ? this.roots()[0].fsPath : undefined) : systemPrompt();
   }
 
   /** System prompt + history trimmed to the model's context window; consecutive user messages merged. */
@@ -800,7 +825,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       });
 
     return {
-      roots: this.roots(),
+      roots: this.toolRoots(),
       trusted: vscode.workspace.isTrusted,
       signal,
       allowedCommands: config.agent.allowedCommands(),
