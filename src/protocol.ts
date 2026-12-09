@@ -160,6 +160,7 @@ export type FromWebview =
   | { type: "setPermissionMode"; mode: PermissionMode }
   | { type: "executePlan"; mode: PermissionMode }
   | { type: "attachFromDisk" }
+  | { type: "pasteFiles"; files: { name: string; mime: string; data: string }[] }
   | { type: "agentFix"; fix: "openFolder" | "enableAgent" | "pickModel" }
   | { type: "compact"; focus?: string }
   | { type: "slash"; name: string; arg: string }

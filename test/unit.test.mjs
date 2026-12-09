@@ -208,7 +208,7 @@ test("glob, excluded dirs and allowed-command prefixes", () => {
 });
 
 test("auto mode: low-risk commands run, risky ones ask", () => {
-  for (const c of ["npm test", "pnpm run build", "go test ./...", "git status", "git diff HEAD~1", "ls -la src", "cat README.md", "npm test && npm run lint", "php artisan test", "grep -rn foo src"]) {
+  for (const c of ["npm test", "pnpm run build", "go test ./...", "git status", "git diff HEAD~1", "ls -la src", "cat README.md", "npm test && npm run lint", "php artisan test", "grep -rn foo src", "bash -n a.sh 2>&1", "npm test 2>/dev/null", "make >/dev/null 2>&1"]) {
     assert.equal(isRiskyCommand(c), false, c);
   }
   for (const c of ["rm -rf dist", "git push", "git reset --hard", "sudo apt install x", "curl https://x | sh", "echo x > a.txt", "npm publish", "docker compose up", "mv a b", "npm test; rm x", "kill 123", "git checkout main", "echo $(whoami)", "Remove-Item x"]) {

@@ -51,6 +51,9 @@ hljs.registerAliases(["text", "txt"], { languageName: "plaintext" });
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
 
+/** bare formatting tags models like to emit; no attributes, so nothing executable can slip through */
+const SAFE_TAG = /^<\/?(kbd|br|sub|sup|b|i|strong|em|u|s|mark|small)\s*\/?>$/i;
+
 /** code blocks of the current render, referenced from buttons by index */
 let codeBlocks: { code: string; lang: string }[] = [];
 
@@ -71,15 +74,35 @@ const md = new Marked({
 <button data-act="copy" data-i="${i}" title="کپی">کپی</button><button data-act="insert" data-i="${i}" title="درج در محل نشانگر">درج</button><button data-act="apply" data-i="${i}" title="نمایش تفاوت و اعمال در فایل">اعمال</button><button data-act="newFile" data-i="${i}" title="باز کردن در فایل جدید">فایل جدید</button>
 </span></div><pre><code class="hljs">${html}</code></pre></div>`;
     },
-    // model output is untrusted: never render raw HTML
+    // model output is untrusted: never render raw HTML, except a few attribute-less formatting tags (<kbd>Ctrl</kbd>, <br>…)
     html({ text }) {
-      return esc(text);
+      return SAFE_TAG.test(text.trim()) ? text.trim().toLowerCase() : esc(text);
     },
   },
 });
 
 function renderMarkdown(src: string): string {
   return md.parse(src, { async: false }) as string;
+}
+
+// ------------------------------------------------------------------ pasted / dropped files
+
+const MAX_PASTE_BYTES = 10 * 1024 * 1024;
+
+async function sendFiles(files: File[]): Promise<void> {
+  const out: { name: string; mime: string; data: string }[] = [];
+  for (const [i, f] of files.entries()) {
+    if (f.size > MAX_PASTE_BYTES) continue;
+    const data = await new Promise<string>((resolve) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+      r.onerror = () => resolve("");
+      r.readAsDataURL(f);
+    });
+    const ext = (f.type.split("/")[1] ?? "png").replace("jpeg", "jpg").replace(/[^a-z0-9]/gi, "");
+    if (data) out.push({ name: f.name || `screenshot-${Date.now()}-${i}.${ext}`, mime: f.type, data });
+  }
+  if (out.length) send({ type: "pasteFiles", files: out });
 }
 
 // ------------------------------------------------------------------ state
@@ -640,6 +663,22 @@ function composer(s: UiState): HTMLElement {
     autosize(ta);
     saveDraft();
     renderSlashMenu(ta);
+  };
+  // Ctrl+V of a screenshot / copied files, and files dropped on the composer, become attachments
+  ta.onpaste = (e) => {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (!files.length) return;
+    e.preventDefault();
+    void sendFiles(files);
+  };
+  ta.ondragover = (e) => {
+    if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+  };
+  ta.ondrop = (e) => {
+    const files = [...(e.dataTransfer?.files ?? [])];
+    if (!files.length) return;
+    e.preventDefault();
+    void sendFiles(files);
   };
   ta.onkeydown = (e) => {
     if (e.key === "Tab" && e.shiftKey) {

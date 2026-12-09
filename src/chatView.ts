@@ -38,9 +38,14 @@ const MAX_STORED_API_CONTENT = 120_000;
 const KEEP_VERBATIM = 4;
 export const PANEL_VIEW_TYPE = "hooshi.chatPanel";
 
+/** images sent to vision models as image_url parts instead of text */
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
+
 interface StoredMessage extends UiMessage {
   /** what was actually sent to the model (text + attached context) */
   apiContent?: string;
+  /** absolute paths of images attached to this user message */
+  images?: string[];
   /** agent round: tool calls the model made and their results (by call id) */
   toolCalls?: ToolCall[];
   toolResults?: Record<string, string>;
@@ -224,7 +229,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       accountDetail: this.models.account?.detail ?? this.models.accountError,
       lowBalance: this.models.account?.low,
       conversationId: this.conversation.id,
-      messages: this.conversation.messages.map(({ apiContent: _a, toolCalls: _c, toolResults: _r, ...m }) => m),
+      messages: this.conversation.messages.map(({ apiContent: _a, toolCalls: _c, toolResults: _r, images: _i, ...m }) => m),
       busy: !!this.abort,
       attachments: this.attachments.map((u) => ({ label: u.path.split("/").pop() ?? u.path, path: relPath(u) })),
       includeEditor: this.includeEditor,
@@ -304,6 +309,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     for (const u of uris) if (!this.attachments.some((a) => a.toString() === u.toString())) this.attachments.push(u);
     await this.reveal();
     await this.pushState();
+  }
+
+  /** Screenshots / files pasted or dropped into the composer: saved under the extension's storage, then attached. */
+  private async attachPasted(files: { name: string; mime: string; data: string }[]): Promise<void> {
+    const dir = vscode.Uri.joinPath(this.ctx.globalStorageUri, "pasted");
+    await vscode.workspace.fs.createDirectory(dir);
+    const uris: vscode.Uri[] = [];
+    for (const f of files.slice(0, 10)) {
+      const name = `${Date.now().toString(36)}-${(f.name || "file").replace(/[^\w.\-]+/g, "_").slice(-80)}`;
+      const uri = vscode.Uri.joinPath(dir, name);
+      await vscode.workspace.fs.writeFile(uri, Buffer.from(f.data, "base64"));
+      uris.push(uri);
+    }
+    if (uris.length) await this.attachUris(uris);
   }
 
   async newChat(): Promise<void> {
@@ -426,6 +445,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       case "executePlan":
         await this.setPermissionMode(m.mode === "plan" ? "acceptEdits" : m.mode);
         return this.send("طرح بالا را اجرا کن.", { skipEditor: true });
+      case "pasteFiles":
+        return this.attachPasted(m.files);
       case "attachFromDisk": {
         const picked = await vscode.window.showOpenDialog({ canSelectMany: true, title: "پیوست فایل به گفتگو" });
         if (picked) await this.attachUris(picked);
@@ -575,13 +596,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       void vscode.window.showWarningMessage("برای گفتگو ابتدا وارد هوشی شوید.");
       return;
     }
-    const { block, labels } = await this.collectContext(opts.skipEditor);
+    const { block, labels, images } = await this.collectContext(opts.skipEditor);
     const apiBody = opts.apiText ?? text;
     const user: StoredMessage = {
       role: "user",
       content: text,
       context: [...(opts.contextLabels ?? []), ...labels],
       apiContent: block ? `<context>\n${block}\n</context>\n\n${apiBody}` : apiBody,
+      ...(images.length ? { images } : {}),
     };
     this.attachments = [];
     this.conversation.messages.push(user);
@@ -600,6 +622,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     await this.run();
   }
 
+  /** data: URLs of a user message's images for a vision model; for other models a note replaces them. */
+  private imagesFor(m: StoredMessage): { images?: string[]; content?: string } {
+    if (!m.images?.length) return {};
+    const names = m.images.map((p) => path.basename(p)).join(", ");
+    if (!this.models.currentInfo()?.capabilities.includes("vision")) {
+      return { content: `${m.apiContent ?? m.content}\n\n[${m.images.length} image(s) attached (${names}) — this model cannot see images; tell the user to pick a vision model to analyse them.]` };
+    }
+    const urls: string[] = [];
+    for (const p of m.images) {
+      try {
+        const ext = path.extname(p).slice(1).toLowerCase().replace("jpg", "jpeg");
+        urls.push(`data:image/${ext};base64,${fs.readFileSync(p).toString("base64")}`);
+      } catch {
+        /* deleted since: skip */
+      }
+    }
+    return urls.length ? { images: urls } : {};
+  }
+
   /** OpenAI-format history for the next request. `flatten` turns tool rounds into plain text (model without tools). */
   private buildHistory(flatten: boolean): ChatMessage[][] {
     const groups: ChatMessage[][] = [];
@@ -611,7 +652,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         continue;
       }
       if (m.role === "user") {
-        groups.push([{ role: "user", content: m.apiContent ?? m.content }]);
+        groups.push([{ role: "user", content: m.apiContent ?? m.content, ...this.imagesFor(m) }]);
         continue;
       }
       const calls = m.toolCalls ?? [];
@@ -646,7 +687,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     for (const g of groups.slice(start)) {
       for (const msg of g) {
         const prev = out[out.length - 1];
-        if (msg.role === "user" && prev.role === "user") prev.content = `${prev.content}\n\n${msg.content}`;
+        if (msg.role === "user" && prev.role === "user") {
+          prev.content = `${prev.content}\n\n${msg.content}`;
+          if (msg.images?.length) prev.images = [...(prev.images ?? []), ...msg.images];
+        }
         else out.push({ ...msg });
       }
     }
@@ -947,9 +991,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   }
 
   /** Selection / active file + @file attachments, within MAX_ATTACH_BYTES. */
-  private async collectContext(skipEditor?: boolean): Promise<{ block: string; labels: string[] }> {
+  private async collectContext(skipEditor?: boolean): Promise<{ block: string; labels: string[]; images: string[] }> {
     const parts: string[] = [];
     const labels: string[] = [];
+    const images: string[] = [];
     let budget = MAX_ATTACH_BYTES;
     const add = (label: string, text: string) => {
       if (budget <= 0) return;
@@ -966,6 +1011,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     }
     for (const uri of this.attachments) {
       if (editor && !skipEditor && this.includeEditor && uri.toString() === editor.document.uri.toString()) continue;
+      if (uri.scheme === "file" && IMAGE_EXT.test(uri.fsPath)) {
+        images.push(uri.fsPath);
+        labels.push(path.basename(uri.fsPath));
+        continue;
+      }
       try {
         const doc = await vscode.workspace.openTextDocument(uri);
         add(uri.path.split("/").pop() ?? uri.path, codeBlockFor(doc));
@@ -974,7 +1024,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         if (bytes) add(uri.path.split("/").pop() ?? uri.path, `File: ${relPath(uri)}\n${fence(bytes)}`);
       }
     }
-    return { block: parts.join("\n\n"), labels };
+    return { block: parts.join("\n\n"), labels, images };
   }
 
   private async pickFiles(): Promise<void> {

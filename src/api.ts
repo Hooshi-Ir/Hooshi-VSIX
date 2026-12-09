@@ -123,8 +123,20 @@ export function priceHint(p?: ModelPrice): string | undefined {
 
 export type { ToolCall } from "./toolCalls";
 
+/** OpenAI wire format: a user message with images becomes [{text}, {image_url}…]. */
+export function wireMessage(m: ChatMessage): unknown {
+  if (m.role !== "user" || !m.images?.length) {
+    if ("images" in m) {
+      const { images: _i, ...rest } = m;
+      return rest;
+    }
+    return m;
+  }
+  return { role: "user", content: [{ type: "text", text: m.content }, ...m.images.map((url) => ({ type: "image_url", image_url: { url } }))] };
+}
+
 export type ChatMessage =
-  | { role: "system" | "user"; content: string }
+  | { role: "system" | "user"; content: string; /** data: URLs of attached images (user messages; sent as image_url parts) */ images?: string[] }
   | { role: "assistant"; content: string | null; tool_calls?: ToolCall[] }
   | { role: "tool"; tool_call_id: string; content: string };
 
@@ -350,7 +362,7 @@ export class HooshiClient {
   private body(o: ChatOptions, stream: boolean): string {
     return JSON.stringify({
       model: o.model,
-      messages: o.messages,
+      messages: o.messages.map(wireMessage),
       stream,
       ...(stream ? { stream_options: { include_usage: true } } : {}),
       max_tokens: o.maxTokens ?? config.maxTokens(),

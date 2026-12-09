@@ -13,14 +13,18 @@ export function estimateTokens(text: string | null | undefined): number {
 
 interface MessageLike {
   content?: string | null;
+  images?: string[];
   tool_calls?: { function: { name: string; arguments: string } }[];
 }
+
+/** rough cost of one attached image (vision models bill ~1–1.6K tokens per screenshot) */
+export const IMAGE_TOKENS = 1500;
 
 /** ≈ tokens of an OpenAI-style message list (content + tool-call arguments + small per-message overhead). */
 export function estimateMessages(messages: MessageLike[]): number {
   let n = 0;
   for (const m of messages) {
-    n += 4 + estimateTokens(m.content);
+    n += 4 + estimateTokens(m.content) + (m.images?.length ?? 0) * IMAGE_TOKENS;
     for (const c of m.tool_calls ?? []) n += 8 + estimateTokens(c.function.name) + estimateTokens(c.function.arguments);
   }
   return n;

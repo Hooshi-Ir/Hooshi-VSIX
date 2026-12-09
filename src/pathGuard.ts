@@ -149,5 +149,7 @@ const RISKY_COMMAND =
   /(^|[\s;&|(])(rm|rmdir|del|erase|rd|mv|move|dd|mkfs\S*|format|chmod|chown|chgrp|sudo|su|doas|shutdown|reboot|halt|poweroff|kill|pkill|killall|taskkill|curl|wget|ssh|scp|rsync|ftp|nc|ncat|telnet|eval|exec|crontab|systemctl|service|iptables|ufw)(?=$|[\s;&|)])|\bgit\s+(push|reset|clean|rebase|checkout|restore|switch|merge|commit|tag|branch\s+-[dD]|stash\s+(drop|clear)|filter-branch|gc|remote)|\b(npm|pnpm|yarn|bun)\s+(publish|unpublish|login|logout|adduser|token|owner|deprecate)|\b(docker|podman|kubectl|helm|terraform)\b|\b(pip|pip3)\s+uninstall|>|\|\s*(sh|bash|zsh|pwsh|powershell|cmd)\b|\$\(|`|\b(Remove-Item|Move-Item|Set-ExecutionPolicy|Invoke-WebRequest|Invoke-Expression|iex|iwr)\b/i;
 
 export function isRiskyCommand(command: string): boolean {
-  return RISKY_COMMAND.test(command.trim());
+  // stream merges and discards (2>&1, >/dev/null, 2>/dev/null, >&2) write no file: not a reason to stop
+  const cmd = command.trim().replace(/\d?>&\d|&?\d?>\s*\/dev\/null\b/g, " ");
+  return RISKY_COMMAND.test(cmd);
 }
