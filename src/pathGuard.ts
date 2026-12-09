@@ -146,10 +146,28 @@ export function isCommandAllowed(command: string, allowed: string[]): boolean {
  * history-rewriting or publishing git/npm/docker operations, shell redirection/piping into a shell.
  */
 const RISKY_COMMAND =
-  /(^|[\s;&|(])(rm|rmdir|del|erase|rd|mv|move|dd|mkfs\S*|format|chmod|chown|chgrp|sudo|su|doas|shutdown|reboot|halt|poweroff|kill|pkill|killall|taskkill|curl|wget|ssh|scp|rsync|ftp|nc|ncat|telnet|eval|exec|crontab|systemctl|service|iptables|ufw)(?=$|[\s;&|)])|\bgit\s+(push|reset|clean|rebase|checkout|restore|switch|merge|commit|tag|branch\s+-[dD]|stash\s+(drop|clear)|filter-branch|gc|remote)|\b(npm|pnpm|yarn|bun)\s+(publish|unpublish|login|logout|adduser|token|owner|deprecate)|\b(docker|podman|kubectl|helm|terraform)\b|\b(pip|pip3)\s+uninstall|>|\|\s*(sh|bash|zsh|pwsh|powershell|cmd)\b|\$\(|`|\b(Remove-Item|Move-Item|Set-ExecutionPolicy|Invoke-WebRequest|Invoke-Expression|iex|iwr)\b/i;
+  /(^|[\s;&|(])(rm|rmdir|del|erase|rd|mv|move|dd|mkfs\S*|format|chmod|chown|chgrp|sudo|su|doas|shutdown|reboot|halt|poweroff|kill|pkill|killall|taskkill|curl|wget|ssh|scp|rsync|ftp|nc|ncat|telnet|eval|exec|crontab|systemctl|service|iptables|ufw)(?=$|[\s;&|)])|\bgit\s+(push|reset|clean|rebase|checkout|restore|switch|merge|commit|tag|branch\s+-[dD]|stash\s+(drop|clear)|filter-branch|gc|remote)|\b(npm|pnpm|yarn|bun)\s+(publish|unpublish|login|logout|adduser|token|owner|deprecate)|\b(docker|podman|kubectl|helm|terraform)\b|\b(pip|pip3)\s+uninstall|\|\s*(sh|bash|zsh|pwsh|powershell|cmd)\b|\$\(|`|\b(Remove-Item|Move-Item|Set-ExecutionPolicy|Invoke-WebRequest|Invoke-Expression|iex|iwr)\b/i;
 
 export function isRiskyCommand(command: string): boolean {
   // stream merges and discards (2>&1, >/dev/null, 2>/dev/null, >&2) write no file: not a reason to stop
-  const cmd = command.trim().replace(/\d?>&\d|&?\d?>\s*\/dev\/null\b/g, " ");
-  return RISKY_COMMAND.test(cmd);
+  let cmd = command.trim().replace(/\d?>&\d|&?\d?>\s*\/dev\/null\b/g, " ");
+  // a read-only HTTP check (curl GET/HEAD that sends no data and writes no file) is safe to run unasked
+  cmd = cmd
+    .split(/(\|\||&&|;|\|)/)
+    .map((part) => (/^\s*(?:(?:do|then|else|time)\s+)?curl\s/.test(part) && isReadOnlyCurl(part) ? part.replace(/\bcurl\b/, "http-get") : part))
+    .join("");
+  // a file redirect (> / >>) outside quotes; inside quotes ('<title>', -w '%{x}>') it is just text
+  const redirect = />/.test(cmd.replace(/'[^']*'|"[^"]*"/g, "''"));
+  return redirect || RISKY_COMMAND.test(cmd);
+}
+
+const CURL_WRITES = /(^|\s)(-[a-zA-Z]*[dFTOKJ][a-zA-Z]*\b|--(data\S*|form\S*|json|upload-file|remote-name\S*|config|output-dir|cookie-jar|create-dirs)\b|-c\s)/;
+
+function isReadOnlyCurl(part: string): boolean {
+  if (CURL_WRITES.test(part)) return false;
+  // -o / --output only to /dev/null
+  const out = part.match(/(?:^|\s)(?:-[a-zA-Z]*o|--output)(?:\s+|=)(\S+)/);
+  if (out && out[1] !== "/dev/null") return false;
+  const method = part.match(/(?:^|\s)(?:-X|--request)(?:\s+|=)['"]?(\w+)/);
+  return !method || /^(GET|HEAD|OPTIONS)$/i.test(method[1]);
 }
