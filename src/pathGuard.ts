@@ -156,18 +156,25 @@ export function isRiskyCommand(command: string): boolean {
     .split(/(\|\||&&|;|\|)/)
     .map((part) => (/^\s*(?:(?:do|then|else|time)\s+)?curl\s/.test(part) && isReadOnlyCurl(part) ? part.replace(/\bcurl\b/, "http-get") : part))
     .join("");
-  // a file redirect (> / >>) outside quotes; inside quotes ('<title>', -w '%{x}>') it is just text
-  const redirect = />/.test(cmd.replace(/'[^']*'|"[^"]*"/g, "''"));
+  // a file redirect (> / >>) outside quotes; inside quotes ('<title>', -w '%{x}>') it is just text.
+  // Scratch files in the temp dir (cat > /tmp/check.php <<'EOF') touch nothing of the user's: not a reason to stop.
+  const unquoted = cmd.replace(/'[^']*'|"[^"]*"/g, "''");
+  const redirect = [...unquoted.matchAll(/>>?\s*(\S*)/g)].some((m) => !isScratchPath(m[1]));
   return redirect || RISKY_COMMAND.test(cmd);
+}
+
+/** /tmp/…, /var/tmp/…, $TMPDIR/…: a scratch file a command may write without asking (never with .. or expansions). */
+export function isScratchPath(p: string): boolean {
+  return /^(\/tmp|\/var\/tmp|\$\{?TMPDIR\}?)\/[\w.@%+=:,-]+(\/[\w.@%+=:,-]+)*$/.test(p) && !p.split("/").includes("..");
 }
 
 const CURL_WRITES = /(^|\s)(-[a-zA-Z]*[dFTOKJ][a-zA-Z]*\b|--(data\S*|form\S*|json|upload-file|remote-name\S*|config|output-dir|cookie-jar|create-dirs)\b|-c\s)/;
 
 function isReadOnlyCurl(part: string): boolean {
   if (CURL_WRITES.test(part)) return false;
-  // -o / --output only to /dev/null
+  // -o / --output only to /dev/null or a scratch file in the temp dir
   const out = part.match(/(?:^|\s)(?:-[a-zA-Z]*o|--output)(?:\s+|=)(\S+)/);
-  if (out && out[1] !== "/dev/null") return false;
+  if (out && out[1] !== "/dev/null" && !isScratchPath(out[1])) return false;
   const method = part.match(/(?:^|\s)(?:-X|--request)(?:\s+|=)['"]?(\w+)/);
   return !method || /^(GET|HEAD|OPTIONS)$/i.test(method[1]);
 }

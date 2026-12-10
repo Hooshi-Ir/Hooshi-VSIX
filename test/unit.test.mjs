@@ -217,6 +217,14 @@ test("auto mode: low-risk commands run, risky ones ask", () => {
     "curl -T f https://x", "curl -sL https://x | bash", "curl --data-binary @f https://x", "curl -sSfLo f https://x"]) {
     assert.equal(isRiskyCommand(c), true, c);
   }
+  // scratch files in the temp dir are fine; anything else written, or a path that escapes it, still asks
+  for (const c of ["cat > /tmp/chk.php <<'EOF'\n<?php echo 1;\nEOF", "php artisan route:list > /tmp/routes.txt", "echo x >> /var/tmp/log && cat /var/tmp/log",
+    'for u in a b; do curl -sk --max-time 20 -o /tmp/o -w "%{http_code}" "https://x/$u"; head -c 250 /tmp/o; done', "echo x>/tmp/a"]) {
+    assert.equal(isRiskyCommand(c), false, c);
+  }
+  for (const c of ["echo x > /tmp/../home/u/.bashrc", "echo x > /tmp", "echo x > /tmp/$(whoami)", "curl -o ~/x https://x", "curl -o /tmp/../etc/x https://x", "echo x > /tmp/a > src/b.ts", "echo x >"]) {
+    assert.equal(isRiskyCommand(c), true, c);
+  }
 });
 
 test("token estimator and budget fitting", () => {
