@@ -39,7 +39,7 @@ export interface ToolHost {
   trusted: boolean;
   signal: AbortSignal;
   allowedCommands: string[];
-  /** permission mode may pre-approve a command (e.g. "auto" runs low-risk ones) */
+  /** permission mode may pre-approve a command ("auto" runs every command) */
   autoApproveCommand?(command: string): boolean;
   /** ask the user (chat buttons); resolves true when allowed */
   approve(req: ApprovalRequest): Promise<boolean>;
@@ -88,7 +88,7 @@ export function toolDefinitions(trusted: boolean): ToolDefinition[] {
       path: { type: "string", description: "File path relative to the workspace root." },
       content: { type: "string", description: "Complete file content." },
     }, ["path", "content"]),
-    fn("run_command", "Run a shell command in the workspace root (non-interactive; stdin is closed) and return its exit code and output. The user must approve each command.", {
+    fn("run_command", "Run a shell command in the workspace root (non-interactive; stdin is closed) and return its exit code and output. The user may be asked to approve it.", {
       command: { type: "string", description: "The command line to run." },
       timeout_ms: { type: "integer", description: `Timeout in milliseconds (default ${COMMAND_DEFAULT_TIMEOUT}, max ${COMMAND_MAX_TIMEOUT}).` },
     }, ["command"]),

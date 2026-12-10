@@ -22,7 +22,7 @@ import {
 } from "./context";
 import { DiffManager } from "./diff";
 import { ModelStore, PROVIDER_NAMES, showHooshiError } from "./models";
-import { isRiskyCommand, WorkspaceRoot } from "./pathGuard";
+import { WorkspaceRoot } from "./pathGuard";
 import { agentSystemPrompt, codeBlockFor, fence, relPath, systemPrompt } from "./prompts";
 import { FromWebview, PERMISSION_MODES, PermissionMode, ToWebview, UiMessage, UiState, UiToolStep } from "./protocol";
 import { parseArgs } from "./toolCalls";
@@ -445,6 +445,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         return this.setPermissionMode(m.mode);
       case "executePlan":
         await this.setPermissionMode(m.mode === "plan" ? "acceptEdits" : m.mode);
+        if (this.permissionMode === "plan") return; // the auto-mode warning was declined
         return this.send("طرح بالا را اجرا کن.", { skipEditor: true });
       case "pasteFiles":
         return this.attachPasted(m.files);
@@ -515,6 +516,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   }
 
   async setPermissionMode(mode: PermissionMode): Promise<void> {
+    // auto runs every command unasked: the one and only warning is given when it is switched on
+    if (mode === "auto" && this.permissionMode !== "auto") {
+      const ok = "روشن کردن حالت خودکار";
+      const pick = await vscode.window.showWarningMessage(
+        "در حالت خودکار، هوشی همهٔ فرمان‌ها (از جمله حذف فایل، git push، ssh و curl) و همهٔ ویرایش‌ها را بدون پرسیدن اجرا می‌کند. فقط در پروژه‌ای که به آن اطمینان دارید روشن کنید.",
+        { modal: true },
+        ok,
+      );
+      if (pick !== ok) return this.pushState();
+    }
     await this.ctx.globalState.update(MODE_KEY, mode);
     // edits already waiting for review are accepted when switching to a mode that edits on its own
     if (mode === "acceptEdits" || mode === "auto") for (const a of [...this.approvals.values()]) if (a.kind === "edit") a.settle("accept");
@@ -874,7 +885,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       trusted: vscode.workspace.isTrusted,
       signal,
       allowedCommands: config.agent.allowedCommands(),
-      autoApproveCommand: (command: string) => this.permissionMode === "auto" && !isRiskyCommand(command),
+      autoApproveCommand: () => this.permissionMode === "auto",
       approve: async (req: ApprovalRequest) => {
         if (!this.panel?.visible && !this.view?.visible) void this.reveal();
         const d = await waitForUser({ kind: req.kind, detail: req.detail });

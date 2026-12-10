@@ -74,7 +74,7 @@ export const PERMISSION_MODES: { id: PermissionMode; label: string; description:
   { id: "manual", label: "دستی", description: "هوشی پیش از هر ویرایش و بیشتر فرمان‌ها از شما اجازه می‌گیرد", icon: "hand" },
   { id: "acceptEdits", label: "ویرایش خودکار", description: "هوشی فایل‌های پروژه را بدون پرسیدن ویرایش و ایجاد می‌کند", icon: "code" },
   { id: "plan", label: "طرح", description: "هوشی کد را بررسی می‌کند و پیش از هر تغییری یک طرح ارائه می‌دهد", icon: "plan" },
-  { id: "auto", label: "خودکار", description: "کارهای کم‌خطر را خودش انجام می‌دهد، کارهای پرخطر را متوقف می‌کند و به‌ندرت می‌پرسد", icon: "bolt" },
+  { id: "auto", label: "خودکار", description: "پس از یک بار تأیید، همهٔ فرمان‌ها و ویرایش‌ها را بدون پرسیدن اجرا می‌کند", icon: "bolt" },
 ];
 
 export interface UiState {
