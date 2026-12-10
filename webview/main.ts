@@ -190,6 +190,12 @@ function render(): void {
   if (ta && !state.busy) ta.focus();
 }
 
+/** The cat logo; its URL comes from the host page (webview resource URIs differ per session). */
+function logoMark(size = ""): HTMLElement | undefined {
+  const src = document.body.dataset.logo;
+  return src ? h("img", { class: `logo-mark ${size}`.trim(), src, alt: "", "aria-hidden": "true", width: "88", height: "88" }) : undefined;
+}
+
 function signInScreen(): HTMLElement {
   const btn1 = h("button", { class: "primary" }, "ورود با حساب هوشی");
   btn1.onclick = () => send({ type: "signIn" });
@@ -198,6 +204,7 @@ function signInScreen(): HTMLElement {
   return h(
     "div",
     { class: "welcome", dir: "rtl" },
+    logoMark(),
     h("div", { class: "logo" }, "هوشی"),
     h("p", {}, "دستیار کدنویسی هوشی: Claude، GPT و Gemini داخل VS Code."),
     btn1,
@@ -471,7 +478,7 @@ function messagesView(s: UiState): HTMLElement {
       b.onclick = () => send({ type: "send", text: t });
       return b;
     });
-    list.append(h("div", { class: "empty", dir: "rtl" }, h("div", { class: "logo small" }, "هوشی"), h("p", {}, "دربارهٔ کدتان بپرسید. فایل باز یا متن انتخاب‌شده خودکار پیوست می‌شود."), h("div", { class: "suggestions" }, ...chips)));
+    list.append(h("div", { class: "empty", dir: "rtl" }, logoMark("small"), h("div", { class: "logo small" }, "هوشی"), h("p", {}, "دربارهٔ کدتان بپرسید. فایل باز یا متن انتخاب‌شده خودکار پیوست می‌شود."), h("div", { class: "suggestions" }, ...chips)));
   }
   s.messages.forEach((m, i) => list.append(messageView(m, i, i === s.messages.length - 1)));
   if (s.compacting) list.append(h("div", { class: "marker" }, "در حال خلاصه‌سازی گفتگو…"));

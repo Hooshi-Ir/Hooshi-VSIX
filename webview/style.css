@@ -15,6 +15,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .welcome { padding: 20px 16px; display: flex; flex-direction: column; align-items: stretch; text-align: center; }
 .logo { font-size: 2.2em; font-weight: 900; color: var(--brand); margin: 8px 0; }
 .logo.small { font-size: 1.6em; }
+.logo-mark { width: 88px; height: 88px; object-fit: contain; align-self: center; margin: 4px auto -4px; display: block; }
+.logo-mark.small { width: 64px; height: 64px; }
 .primary, .secondary, .send { border: 0; border-radius: var(--radius); padding: 8px 12px; }
 .primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
 .primary:hover { background: var(--vscode-button-hoverBackground); }

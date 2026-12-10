@@ -168,6 +168,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const nonce = crypto.randomBytes(16).toString("base64");
     const js = webview.asWebviewUri(vscode.Uri.joinPath(media, "webview.js"));
     const css = webview.asWebviewUri(vscode.Uri.joinPath(media, "webview.css"));
+    const logo = webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, "media", "logo.webp"));
     const csp = [
       "default-src 'none'",
       `style-src ${webview.cspSource}`,
@@ -184,7 +185,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 <link rel="stylesheet" href="${css}">
 <title>هوشی</title>
 </head>
-<body class="${kind}">
+<body class="${kind}" data-logo="${logo}">
 <div id="app"></div>
 <script nonce="${nonce}" src="${js}"></script>
 </body>
