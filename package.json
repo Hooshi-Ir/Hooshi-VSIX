@@ -2,7 +2,7 @@
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
   "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT و Gemini داخل VS Code؛ با اشتراک هوشی یا کلید API.",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
@@ -453,14 +453,6 @@
           "default": true,
           "markdownDescription": "حالت عامل: مدل با ابزارها فایل‌های پروژه را فهرست می‌کند، می‌خواند و جستجو می‌کند و با تأیید شما ویرایش می‌کند یا فرمان اجرا می‌کند. برای مدل‌های بدون قابلیت `tools` خودکار به حالت پیوست فایل برمی‌گردد.",
           "order": 20
-        },
-        "hooshi.agent.maxSteps": {
-          "type": "number",
-          "default": 25,
-          "minimum": 1,
-          "maximum": 200,
-          "description": "حداکثر تعداد دور درخواست به مدل (با فراخوانی ابزار) در هر پیام شما.",
-          "order": 21
         },
         "hooshi.agent.allowedCommands": {
           "type": "array",

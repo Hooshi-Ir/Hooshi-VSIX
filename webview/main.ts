@@ -184,8 +184,10 @@ function render(): void {
   codeBlocks = [];
   app.replaceChildren(state.signedIn ? chatScreen(state) : signInScreen());
   renderChips();
+  stickyKey = "";
   const list = document.getElementById("messages");
   if (list) list.scrollTop = list.scrollHeight;
+  updateStickyPrompt();
   const ta = document.querySelector<HTMLTextAreaElement>("#input");
   if (ta && !state.busy) ta.focus();
 }
@@ -483,7 +485,75 @@ function messagesView(s: UiState): HTMLElement {
   s.messages.forEach((m, i) => list.append(messageView(m, i, i === s.messages.length - 1)));
   if (s.compacting) list.append(h("div", { class: "marker" }, "در حال خلاصه‌سازی گفتگو…"));
   list.addEventListener("click", onMessageClick);
-  return list;
+  list.addEventListener("scroll", scheduleSticky, { passive: true });
+  return h("div", { class: "chat-body" }, h("div", { class: "sticky-prompt", id: "stickyPrompt" }), list);
+}
+
+// ---------------------------------------------- pinned prompt above the transcript
+
+let stickyIndex = -1;
+let stickyOpen = false;
+let stickyKey = "";
+let stickyFrame = 0;
+
+/** scroll fires far more often than the screen repaints; one measurement per frame is plenty */
+function scheduleSticky(): void {
+  stickyFrame ||= requestAnimationFrame(() => {
+    stickyFrame = 0;
+    updateStickyPrompt();
+  });
+}
+
+/**
+ * Keeps the user prompt that has scrolled past the top edge pinned there; scrolling further up swaps it
+ * for the prompt before it. Nothing is pinned while the current prompt is still fully in view.
+ */
+function updateStickyPrompt(): void {
+  const list = document.getElementById("messages");
+  const bar = document.getElementById("stickyPrompt");
+  if (!list || !bar || !state) return;
+  const edge = list.getBoundingClientRect().top;
+  let found = -1;
+  for (const el of list.querySelectorAll<HTMLElement>(".msg.user")) {
+    if (el.getBoundingClientRect().top >= edge) break;
+    found = Number(el.dataset.index);
+  }
+  const m = found >= 0 ? state.messages[found] : undefined;
+  if (!m?.content) {
+    if (stickyKey) bar.replaceChildren();
+    stickyKey = "";
+    stickyIndex = -1;
+    stickyOpen = false;
+    bar.classList.remove("visible");
+    return;
+  }
+  if (found !== stickyIndex) {
+    stickyIndex = found;
+    stickyOpen = false;
+  }
+  bar.classList.add("visible");
+  if (stickyKey === `${found}|${stickyOpen}`) return;
+  stickyKey = `${found}|${stickyOpen}`;
+  bar.replaceChildren(stickyPromptBody(m, found));
+}
+
+function stickyPromptBody(m: UiMessage, index: number): HTMLElement {
+  const long = m.content.length > 140 || m.content.includes("\n");
+  const text = h("div", { class: `sticky-text${stickyOpen ? " open" : ""}`, dir: "auto", title: "رفتن به این پیام" }, m.content);
+  text.onclick = () => {
+    document.getElementById("messages")?.querySelector<HTMLElement>(`.msg[data-index="${index}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" });
+  };
+  const body = h("div", { class: "sticky-inner" }, text);
+  if (long) {
+    const btn = h("button", { class: "sticky-toggle" }, stickyOpen ? "نمایش کمتر" : "نمایش بیشتر");
+    btn.onclick = () => {
+      stickyOpen = !stickyOpen;
+      stickyKey = "";
+      updateStickyPrompt();
+    };
+    body.append(btn);
+  }
+  return body;
 }
 
 function messageView(m: UiMessage, index: number, last: boolean): HTMLElement {
@@ -621,6 +691,7 @@ function scheduleMessage(index: number): void {
     }
     dirty.clear();
     if (nearBottom) list.scrollTop = list.scrollHeight;
+    updateStickyPrompt();
   });
 }
 

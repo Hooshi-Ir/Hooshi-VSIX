@@ -36,6 +36,8 @@ const MAX_CONVERSATIONS = 30;
 const MAX_ATTACH_BYTES = 200_000;
 const MAX_STORED_API_CONTENT = 120_000;
 const KEEP_VERBATIM = 4;
+/** the same tool calls this many rounds in a row means the model is stuck, not working */
+const LOOP_LIMIT = 6;
 export const PANEL_VIEW_TYPE = "hooshi.chatPanel";
 
 /** images sent to vision models as image_url parts instead of text */
@@ -731,11 +733,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const controller = new AbortController();
     this.abort = controller;
     const signal = controller.signal;
-    const maxSteps = config.agent.maxSteps();
     const effort = reasoningEffortParam(this.effort, info?.capabilities);
     const totals = { cost: 0, currency: "", hasCost: false };
     let rounds = 0;
     let reply: StoredMessage | undefined;
+    /** identical tool calls repeated back to back: the only reason the loop stops on its own */
+    let lastSignature = "";
+    let repeats = 0;
     await this.pushState();
 
     try {
@@ -819,10 +823,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
           reply = undefined;
           break;
         }
-        if (rounds >= maxSteps) {
-          const last: StoredMessage = { role: "assistant", content: "", notice: `به سقف ${fa(maxSteps)} مرحله در این نوبت رسید (hooshi.agent.maxSteps). برای ادامه بنویسید «ادامه بده».` };
-          this.conversation.messages.push(last);
-          reply = last;
+        // no step budget: the agent keeps working until it has nothing left to call.
+        // the one exception is a loop — the model asking for the very same tool calls over and over.
+        const signature = result.toolCalls.map((c) => `${c.function.name}${c.function.arguments}`).join("\n");
+        repeats = signature === lastSignature ? repeats + 1 : 1;
+        lastSignature = signature;
+        if (repeats >= LOOP_LIMIT) {
+          r.notice = "به نظر می‌رسد در یک حلقهٔ تکراری افتاده‌ام (همان ابزارها با همان ورودی‌ها چند بار پشت سر هم)؛ برای همین متوقف شدم. اگر ادامه لازم است بنویسید «ادامه بده».";
           break;
         }
       }

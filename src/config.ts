@@ -15,7 +15,6 @@ export const config = {
   autoCompact: () => cfg().get<boolean>("autoCompact") ?? false,
   agent: {
     enabled: () => cfg().get<boolean>("agent.enabled") ?? true,
-    maxSteps: () => Math.max(1, Math.min(200, cfg().get<number>("agent.maxSteps") ?? 25)),
     allowedCommands: () => (cfg().get<string[]>("agent.allowedCommands") ?? []).filter((c) => typeof c === "string" && c.trim()),
   },
   inline: {
