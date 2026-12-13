@@ -74,6 +74,12 @@ button { font: inherit; color: inherit; cursor: pointer; }
   border-radius: var(--radius); padding: 6px 10px; white-space: pre-wrap; word-break: break-word;
 }
 .msg-context { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
+.msg-pictures { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; justify-content: flex-start; }
+.msg-picture {
+  max-width: min(100%, 260px); max-height: 180px; border-radius: var(--radius);
+  border: 1px solid var(--vscode-panel-border, #8884); object-fit: contain; cursor: zoom-in;
+  background: var(--vscode-input-background);
+}
 .markdown { line-height: 1.7; word-break: break-word; }
 .markdown p { margin: 0.4em 0; }
 .markdown ul, .markdown ol { padding-inline-start: 1.4em; margin: 0.4em 0; }

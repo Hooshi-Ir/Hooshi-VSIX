@@ -13,7 +13,7 @@ const builds = test
   ? [
       {
         ...common,
-        entryPoints: { sse: "src/sse.ts", text: "src/text.ts", api: "src/api.ts", net: "src/net.ts", toolCalls: "src/toolCalls.ts", pathGuard: "src/pathGuard.ts", context: "src/context.ts", usage: "src/usage.ts", tools: "src/tools.ts" },
+        entryPoints: { sse: "src/sse.ts", text: "src/text.ts", images: "src/images.ts", api: "src/api.ts", net: "src/net.ts", toolCalls: "src/toolCalls.ts", pathGuard: "src/pathGuard.ts", context: "src/context.ts", usage: "src/usage.ts", tools: "src/tools.ts" },
         outdir: "out-test",
         platform: "node",
         format: "cjs",

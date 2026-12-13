@@ -21,6 +21,7 @@ import {
   reasoningEffortParam,
 } from "./context";
 import { DiffManager } from "./diff";
+import { imageDataUrl, splitLegacyImages } from "./images";
 import { ModelStore, PROVIDER_NAMES, showHooshiError } from "./models";
 import { WorkspaceRoot } from "./pathGuard";
 import { agentSystemPrompt, codeBlockFor, fence, relPath, systemPrompt } from "./prompts";
@@ -38,15 +39,16 @@ const MAX_STORED_API_CONTENT = 120_000;
 const KEEP_VERBATIM = 4;
 /** the same tool calls this many rounds in a row means the model is stuck, not working */
 const LOOP_LIMIT = 6;
+/** files named like this are checked for image bytes whatever their size */
+const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
+/** an unnamed attachment up to this size is sniffed for image bytes too (a pasted screenshot has no proper name) */
+const MAX_SNIFF_BYTES = 2_000_000;
 export const PANEL_VIEW_TYPE = "hooshi.chatPanel";
-
-/** images sent to vision models as image_url parts instead of text */
-const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
 
 interface StoredMessage extends UiMessage {
   /** what was actually sent to the model (text + attached context) */
   apiContent?: string;
-  /** absolute paths of images attached to this user message */
+  /** uri strings of the images attached to this user message (sent as data: URLs, never as text) */
   images?: string[];
   /** agent round: tool calls the model made and their results (by call id) */
   toolCalls?: ToolCall[];
@@ -61,6 +63,26 @@ interface Conversation {
   messages: StoredMessage[];
   /** agent edits are applied without a diff review in this chat */
   autoAccept?: boolean;
+}
+
+/**
+ * Conversations stored before images were sent as image parts carry the PNG bytes as text in `apiContent`.
+ * Repair them once: the bytes are dropped and the message points at its image file instead.
+ */
+function migrateImages(c: Conversation, pasted: string): Conversation {
+  let changed = false;
+  const messages = c.messages.map((m) => {
+    const split = splitLegacyImages(m, (p) => (fs.existsSync(p) ? p : fs.existsSync(`${pasted}/${path.basename(p)}`) ? `${pasted}/${path.basename(p)}` : undefined));
+    if (!split) return m;
+    changed = true;
+    return { ...m, apiContent: split.apiContent, images: split.images.map((f) => vscode.Uri.file(f).toString()) };
+  });
+  return changed ? { ...c, messages } : c;
+}
+
+/** Stored image references are URIs (file:, vscode-remote:, …); very old ones are bare absolute paths. */
+function imageUri(ref: string): vscode.Uri {
+  return ref.includes("://") ? vscode.Uri.parse(ref) : vscode.Uri.file(ref);
 }
 
 /** One rendered copy of the chat UI (sidebar view or editor panel). */
@@ -89,6 +111,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   private abort?: AbortController;
   private compacting = false;
   private attachments: vscode.Uri[] = [];
+  /** image uri → data: URL, read once per session so history is built synchronously */
+  private readonly imageUrls = new Map<string, string>();
   private includeEditor = config.includeActiveFile();
   private lastEditor?: vscode.TextEditor;
   private signedIn = false;
@@ -106,6 +130,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     private readonly diff: DiffManager,
     private readonly log: vscode.OutputChannel,
   ) {
+    this.migrateStored();
     const id = ctx.workspaceState.get<string>(CURRENT_KEY);
     this.conversation = this.conversations().find((c) => c.id === id) ?? this.blank();
     this.lastEditor = vscode.window.activeTextEditor;
@@ -232,7 +257,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       accountDetail: this.models.account?.detail ?? this.models.accountError,
       lowBalance: this.models.account?.low,
       conversationId: this.conversation.id,
-      messages: this.conversation.messages.map(({ apiContent: _a, toolCalls: _c, toolResults: _r, images: _i, ...m }) => m),
+      messages: this.conversation.messages.map(({ apiContent: _a, toolCalls: _c, toolResults: _r, images, ...m }) => ({
+        ...m,
+        ...(images?.length ? { pictures: images.map((u) => this.imageData(u)).filter((u): u is string => !!u) } : {}),
+      })),
       busy: !!this.abort,
       attachments: this.attachments.map((u) => ({ label: u.path.split("/").pop() ?? u.path, path: relPath(u) })),
       includeEditor: this.includeEditor,
@@ -636,23 +664,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     await this.run();
   }
 
+  /** data: URL of an image from the session cache (filled by warmImages); bounded. */
+  private imageData(url: string): string | undefined {
+    return this.imageUrls.get(url);
+  }
+
+  private rememberImage(url: string, data: string): void {
+    if (this.imageUrls.size >= 40) this.imageUrls.delete(this.imageUrls.keys().next().value as string);
+    this.imageUrls.set(url, data);
+  }
+
+  /** Read every image of the conversation into the cache (any scheme: file:, vscode-remote:, …). */
+  private async warmImages(): Promise<void> {
+    for (const m of this.conversation.messages) {
+      for (const url of m.images ?? []) {
+        if (this.imageUrls.has(url)) continue;
+        try {
+          const data = imageDataUrl(await vscode.workspace.fs.readFile(imageUri(url)));
+          if (data) this.rememberImage(url, data);
+        } catch {
+          /* deleted since: imagesFor tells the model so */
+        }
+      }
+    }
+  }
+
   /** data: URLs of a user message's images for a vision model; for other models a note replaces them. */
   private imagesFor(m: StoredMessage): { images?: string[]; content?: string } {
     if (!m.images?.length) return {};
-    const names = m.images.map((p) => path.basename(p)).join(", ");
+    const urls = m.images.map((u) => this.imageData(u)).filter((u): u is string => !!u);
+    const names = m.images.map((u) => path.basename(imageUri(u).path || u)).join(", ");
     if (!this.models.currentInfo()?.capabilities.includes("vision")) {
       return { content: `${m.apiContent ?? m.content}\n\n[${m.images.length} image(s) attached (${names}) — this model cannot see images; tell the user to pick a vision model to analyse them.]` };
     }
-    const urls: string[] = [];
-    for (const p of m.images) {
-      try {
-        const ext = path.extname(p).slice(1).toLowerCase().replace("jpg", "jpeg");
-        urls.push(`data:image/${ext};base64,${fs.readFileSync(p).toString("base64")}`);
-      } catch {
-        /* deleted since: skip */
-      }
-    }
-    return urls.length ? { images: urls } : {};
+    // a picture whose file is gone: tell the model instead of silently pretending the user sent nothing
+    if (!urls.length) return { content: `${m.apiContent ?? m.content}\n\n[${names}: این تصویر دیگر در دسترس نیست.]` };
+    return { images: urls };
   }
 
   /** OpenAI-format history for the next request. `flatten` turns tool rounds into plain text (model without tools). */
@@ -734,6 +781,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     this.abort = controller;
     const signal = controller.signal;
     const effort = reasoningEffortParam(this.effort, info?.capabilities);
+    await this.warmImages();
     const totals = { cost: 0, currency: "", hasCost: false };
     let rounds = 0;
     let reply: StoredMessage | undefined;
@@ -1014,6 +1062,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const parts: string[] = [];
     const labels: string[] = [];
     const images: string[] = [];
+    // whatever the scheme (file:, vscode-remote:, …), an attached image is read as bytes and sent as an image part
+    const imageUrl = async (uri: vscode.Uri): Promise<string | undefined> => {
+      const key = uri.toString();
+      const cached = this.imageData(key);
+      if (cached) return cached;
+      const name = uri.path || uri.fsPath;
+      // read the bytes only when the attachment could be a picture: an image name, or a small file
+      // without an extension (a screenshot saved by a tool that forgot one)
+      const likely = IMAGE_NAME.test(name);
+      let bytes: Uint8Array;
+      try {
+        const { size } = await vscode.workspace.fs.stat(uri);
+        if (!likely && size > MAX_SNIFF_BYTES) return undefined;
+        bytes = await vscode.workspace.fs.readFile(uri);
+      } catch {
+        return undefined;
+      }
+      // only images the vision APIs accept become image parts; everything else stays text
+      const url = imageDataUrl(bytes);
+      if (!url) return undefined;
+      this.rememberImage(key, url);
+      return url;
+    };
     let budget = MAX_ATTACH_BYTES;
     const add = (label: string, text: string) => {
       if (budget <= 0) return;
@@ -1025,14 +1096,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 
     const editor = this.liveEditor();
     if (!skipEditor && this.includeEditor && editor) {
-      const sel = editor.selection;
-      add(this.editorLabel() ?? "editor", codeBlockFor(editor.document, sel.isEmpty ? undefined : sel, MAX_ATTACH_BYTES / 2));
+      // an image open in the editor is attached as a picture, not as a page of binary characters
+      const image = await imageUrl(editor.document.uri);
+      if (image) {
+        images.push(editor.document.uri.toString());
+        labels.push(this.editorLabel() ?? "editor");
+      } else {
+        const sel = editor.selection;
+        add(this.editorLabel() ?? "editor", codeBlockFor(editor.document, sel.isEmpty ? undefined : sel, MAX_ATTACH_BYTES / 2));
+      }
     }
     for (const uri of this.attachments) {
       if (editor && !skipEditor && this.includeEditor && uri.toString() === editor.document.uri.toString()) continue;
-      if (uri.scheme === "file" && IMAGE_EXT.test(uri.fsPath)) {
-        images.push(uri.fsPath);
-        labels.push(path.basename(uri.fsPath));
+      // an image the model can see: the bytes go as an image part, never as text in the prompt.
+      // the file name is only a hint — a screenshot saved without an extension is still an image
+      const image = await imageUrl(uri);
+      if (image) {
+        images.push(uri.toString());
+        labels.push(path.basename(uri.path || uri.fsPath));
         continue;
       }
       try {
@@ -1104,6 +1185,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 
   private conversations(): Conversation[] {
     return this.ctx.workspaceState.get<Conversation[]>(STORE_KEY) ?? [];
+  }
+
+  /** One-time repair of conversations saved when pasted images travelled as text instead of image parts. */
+  private migrateStored(): void {
+    const stored = this.conversations();
+    const pasted = vscode.Uri.joinPath(this.ctx.globalStorageUri, "pasted").fsPath;
+    let changed = false;
+    const fixed = stored.map((c) => {
+      const m = migrateImages(c, pasted);
+      if (m !== c) changed = true;
+      return m;
+    });
+    if (!changed) return;
+    void this.ctx.workspaceState.update(STORE_KEY, fixed);
+    this.log.appendLine("[migrate] pasted images in stored conversations are now sent as images");
   }
 
   private async save(): Promise<void> {

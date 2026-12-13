@@ -22,6 +22,8 @@ export interface UiMessage {
   compact?: { before: number; after: number };
   /** informational line shown above the reply (e.g. "this model has no tool support") */
   notice?: string;
+  /** pictures attached to this user message, as data: URLs (shown as thumbnails) */
+  pictures?: string[];
 }
 
 export interface UiToolStep {

@@ -565,6 +565,7 @@ function messageView(m: UiMessage, index: number, last: boolean): HTMLElement {
     return el;
   }
   const el = h("div", { class: `msg ${m.role}`, "data-index": String(index) });
+  if (m.pictures?.length) el.append(h("div", { class: "msg-pictures" }, ...m.pictures.map((src) => h("img", { class: "msg-picture", src, alt: "", dir: "ltr" }))));
   if (m.context?.length) el.append(h("div", { class: "msg-context" }, ...m.context.map((c) => h("span", { class: "chip static", dir: "ltr" }, `📎 ${c}`))));
   el.append(messageBody(m, last));
   return el;

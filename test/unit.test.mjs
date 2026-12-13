@@ -6,6 +6,7 @@ const require = createRequire(import.meta.url);
 const { SseParser, readSse } = require("../out-test/sse.js");
 const { stripFences, fence, clean } = require("../out-test/text.js");
 const { parseV1Models } = require("../out-test/api.js");
+const { sniffImage, imageDataUrl, splitLegacyImages } = require("../out-test/images.js");
 
 test("SSE: events split across chunks and CRLF", () => {
   const p = new SseParser();
@@ -405,4 +406,59 @@ test("account requests carry device headers; a 401 refreshes once, a revoked ses
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("images: only real image bytes become image parts, whatever the file is called", () => {
+  const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 0]);
+  const gif = Uint8Array.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
+  const webp = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+  assert.equal(sniffImage(png), "png");
+  assert.equal(sniffImage(jpeg), "jpeg");
+  assert.equal(sniffImage(gif), "gif");
+  assert.equal(sniffImage(webp), "webp");
+  // a source file that happens to be named .png is not sent as a picture
+  assert.equal(sniffImage(new TextEncoder().encode("const a = 1;")), undefined);
+  assert.equal(sniffImage(new Uint8Array()), undefined);
+  assert.match(imageDataUrl(png), /^data:image\/png;base64,iVBORw0K/);
+  assert.equal(imageDataUrl(new TextEncoder().encode("not an image")), undefined);
+});
+
+test("images: an attached screenshot is a data: URL, never the raw bytes as text", () => {
+  const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  const url = imageDataUrl(png);
+  assert.equal(url.startsWith("data:image/png;base64,"), true);
+  // decoding it gives back exactly the original bytes: the model sees the picture, not a hex dump
+  assert.deepEqual(Uint8Array.from(Buffer.from(url.split(",")[1], "base64")), png);
+});
+
+test("images: a conversation saved with PNG bytes as text is repaired to a real image + keeps its code context", () => {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2]).toString("utf8");
+  const m = {
+    context: ["mx1-image.png", "src/app.ts"],
+    apiContent: `<context>\nFile: /g/pasted/mx1-image.png\n\`\`\`\n${png}\n\`\`\`\n\nFile: src/app.ts\n\`\`\`ts\nconst a = 1;\n\`\`\`\n</context>\n\nاین اسکرین‌شات رو ببین`,
+  };
+  const out = splitLegacyImages(m, (p) => (p.endsWith("mx1-image.png") ? p : undefined));
+  assert.ok(out, "the message is repaired");
+  assert.deepEqual(out.images, ["/g/pasted/mx1-image.png"]);
+  assert.match(out.apiContent, /File: src\/app\.ts/);
+  assert.match(out.apiContent, /این اسکرین‌شات رو ببین$/);
+  assert.equal(out.apiContent.includes("\u0089PNG"), false, "the raw bytes are gone");
+  // already-migrated and plain-text messages are left alone
+  assert.equal(splitLegacyImages({ ...m, images: ["file:///x.png"] }, () => "/x.png"), undefined);
+  assert.equal(splitLegacyImages({ context: [], apiContent: "hi" }, () => undefined), undefined);
+  // an image whose file is gone stays untouched (nothing to point at)
+  assert.equal(splitLegacyImages(m, () => undefined), undefined);
+});
+
+test("images: a stored message whose context was truncated mid-image still gets its picture back", () => {
+  const m = {
+    context: ["mx2-image.png"],
+    content: "این اسکرین‌شات رو ببین",
+    apiContent: "<context>\nFile: /g/pasted/mx2-image.png\n```\n\u0089PNG\r\n\u001a\n" + "x".repeat(200),
+  };
+  const out = splitLegacyImages(m, (p) => (p.endsWith("mx2-image.png") ? p : undefined));
+  assert.ok(out);
+  assert.deepEqual(out.images, ["/g/pasted/mx2-image.png"]);
+  assert.equal(out.apiContent, "این اسکرین‌شات رو ببین");
 });
