@@ -275,12 +275,19 @@ test("usage normalization: device login (API wallet) and API key", () => {
 
 test("IDE models: Toman price per 1M tokens; plan-blocked models say so", () => {
   const { parseIdeModels, paymentMessage, walletAccount } = require("../out-test/api.js");
-  const models = parseIdeModels({
+  const { models, defaultModel, forceDefault } = parseIdeModels({
     data: [
       { id: "openai/gpt-x", name: "GPT X", provider: "openai", allowed: true, capabilities: ["tools"], price: { unit: "1M_tokens", input: 600000, output: 2400000, cached_input: 60000 } },
       { id: "anthropic/c", name: "C", provider: "anthropic", allowed: false },
     ],
+    default_model: "openai/gpt-x",
+    force_default_model: true,
   });
+  assert.equal(defaultModel, "openai/gpt-x");
+  assert.equal(forceDefault, true);
+  // a default the user's plan does not include is ignored
+  assert.equal(parseIdeModels({ data: [{ id: "a/b", allowed: true }], default_model: "a/b" }).defaultModel, "a/b");
+  assert.equal(parseIdeModels({ data: [{ id: "a/b" }], default_model: "missing/model" }).defaultModel, undefined);
   assert.equal(models[0].price.input, 600000);
   assert.equal(models[0].price.cachedInput, 60000);
   assert.ok(models[0].hint.includes("۶۰۰٬۰۰۰") && models[0].hint.includes("۲٬۴۰۰٬۰۰۰") && models[0].hint.includes("تومان"));

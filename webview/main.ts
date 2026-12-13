@@ -181,15 +181,70 @@ function h(tag: string, attrs: Record<string, string | boolean | undefined> = {}
 
 function render(): void {
   if (!state) return;
+  // typing a word with an IME (Persian keyboards compose letters) must not be interrupted: paint after it ends
+  if (composing) {
+    pendingRender = true;
+    return;
+  }
+  const hadFocus = document.activeElement === input;
+  const caret = hadFocus && input ? { start: input.selectionStart, end: input.selectionEnd, scroll: input.scrollTop } : undefined;
+  const list = document.getElementById("messages");
+  const atBottom = nearBottom();
+  const scrollTop = atBottom ? undefined : list?.scrollTop;
+  const selected = selectionIn(list);
   codeBlocks = [];
-  app.replaceChildren(state.signedIn ? chatScreen(state) : signInScreen());
+  // the textarea is a singleton that survives the rebuild, so focus and the caret never leave the composer
+  const shell = state.signedIn ? chatScreen(state) : signInScreen();
+  app.replaceChildren(shell);
   renderChips();
   stickyKey = "";
-  const list = document.getElementById("messages");
-  if (list) list.scrollTop = list.scrollHeight;
+  if (input && !shell.contains(input)) autosize(input);
+  const next = document.getElementById("messages");
+  // reading a reply while it streams: keep the reading position and any selected text exactly where they were
+  if (next) next.scrollTop = scrollTop ?? next.scrollHeight;
+  restoreSelection(selected);
   updateStickyPrompt();
-  const ta = document.querySelector<HTMLTextAreaElement>("#input");
-  if (ta && !state.busy) ta.focus();
+  if (!state.signedIn) return;
+  if (input) {
+    if (caret) {
+      input.focus();
+      input.setSelectionRange(caret.start, caret.end);
+      input.scrollTop = caret.scroll;
+    } else if (focusComposer) {
+      // the panel just opened or a chat was cleared: put the caret where the user will type
+      focusComposer = false;
+      input.focus();
+    }
+  }
+}
+
+/** text selected in the transcript, kept across a rebuild (copying a reply while it streams) */
+function selectionIn(root?: HTMLElement | null): { text: string; offset: number } | undefined {
+  const sel = window.getSelection();
+  if (!root || !sel || sel.isCollapsed || !sel.rangeCount) return undefined;
+  const r = sel.getRangeAt(0);
+  if (!root.contains(r.commonAncestorContainer)) return undefined;
+  return { text: sel.toString(), offset: r.startOffset };
+}
+
+/** Best effort: find the same text again after the transcript was rebuilt. */
+function restoreSelection(saved: { text: string; offset: number } | undefined): void {
+  if (!saved?.text) return;
+  const list = document.getElementById("messages");
+  if (!list) return;
+  const walker = document.createTreeWalker(list, NodeFilter.SHOW_TEXT);
+  const needle = saved.text.slice(0, 40);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const i = (n.textContent ?? "").indexOf(needle);
+    if (i < 0) continue;
+    const range = document.createRange();
+    range.setStart(n, i);
+    range.setEnd(n, Math.min((n.textContent ?? "").length, i + saved.text.length));
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    return;
+  }
 }
 
 /** The cat logo; its URL comes from the host page (webview resource URIs differ per session). */
@@ -217,7 +272,26 @@ function signInScreen(): HTMLElement {
 }
 
 function chatScreen(s: UiState): HTMLElement {
-  return h("div", { class: "chat" }, topBar(), showUsage ? usagePanel() : showHistory ? historyPanel(s) : messagesView(s), planActions(s), composer(s), footer(s));
+  return h("div", { class: "chat" }, topBar(), tasksBar(s), showUsage ? usagePanel() : showHistory ? historyPanel(s) : messagesView(s), planActions(s), composer(s), footer(s));
+}
+
+/** Agents still working on other conversations; a click jumps to that conversation. */
+function tasksBar(s: UiState): HTMLElement | undefined {
+  if (!s.tasks.length) return undefined;
+  const rows = s.tasks.map((t) => {
+    const mins = Math.max(0, Math.floor((Date.now() - t.startedAt) / 60000));
+    const age = mins < 1 ? "الان" : `${fa(mins)} دقیقه`;
+    const row = h(
+      "button",
+      { class: `task${t.waiting ? " waiting" : ""}`, title: t.waiting ? "منتظر تأیید شماست — برای دیدن ادامهٔ کار کلیک کنید" : "رفتن به این گفتگو" },
+      h("span", { class: t.waiting ? "task-wait" : "task-spin", "aria-hidden": "true" }, t.waiting ? "⏸" : undefined),
+      h("span", { class: "task-title", dir: "auto" }, t.title),
+      h("span", { class: "task-meta" }, t.waiting ? "منتظر تأیید" : t.steps ? `${fa(t.steps)} مرحله · ${age}` : age),
+    );
+    row.onclick = () => send({ type: "loadConversation", id: t.conversationId });
+    return row;
+  });
+  return h("div", { class: "tasks", dir: "rtl" }, h("div", { class: "tasks-head" }, h("span", {}, `🤖 ${fa(s.tasks.length)} ایجنت در حال کار`)), ...rows);
 }
 
 // ------------------------------------------------------------------ icons (inline SVG, stroke style)
@@ -568,6 +642,7 @@ function messageView(m: UiMessage, index: number, last: boolean): HTMLElement {
   if (m.pictures?.length) el.append(h("div", { class: "msg-pictures" }, ...m.pictures.map((src) => h("img", { class: "msg-picture", src, alt: "", dir: "ltr" }))));
   if (m.context?.length) el.append(h("div", { class: "msg-context" }, ...m.context.map((c) => h("span", { class: "chip static", dir: "ltr" }, `📎 ${c}`))));
   el.append(messageBody(m, last));
+  if (m.queued) el.append(h("div", { class: "meta queued" }, "⏳ پس از پایان مرحلهٔ فعلی ارسال می‌شود"));
   return el;
 }
 
@@ -673,6 +748,12 @@ function onMessageClick(e: MouseEvent): void {
   else send({ type: act, code: block.code, lang: block.lang });
 }
 
+/** is the transcript scrolled to the end (so new output may auto-scroll)? */
+function nearBottom(): boolean {
+  const list = document.getElementById("messages");
+  return !list || list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+}
+
 // streaming: re-render only the message being streamed, at most once per frame
 const dirty = new Set<number>();
 let frame = 0;
@@ -682,7 +763,7 @@ function scheduleMessage(index: number): void {
     frame = 0;
     const list = document.getElementById("messages");
     if (!list || !state) return;
-    const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    const follow = nearBottom();
     for (const i of dirty) {
       const el = list.querySelector<HTMLElement>(`.msg[data-index="${i}"]`);
       const m = state.messages[i];
@@ -691,7 +772,7 @@ function scheduleMessage(index: number): void {
       el.querySelector(".msg-body")?.replaceWith(messageBody(m, i === state.messages.length - 1));
     }
     dirty.clear();
-    if (nearBottom) list.scrollTop = list.scrollHeight;
+    if (follow) list.scrollTop = list.scrollHeight;
     updateStickyPrompt();
   });
 }
@@ -735,9 +816,26 @@ function cycleMode(): void {
   send({ type: "setPermissionMode", mode: PERMISSION_MODES[(i + 1) % PERMISSION_MODES.length].id });
 }
 
-function composer(s: UiState): HTMLElement {
-  const ta = h("textarea", { id: "input", rows: "1", dir: "auto", placeholder: s.busy ? "در حال کار… (پیام بعدی پس از پایان ارسال می‌شود)" : "از هوشی بپرسید یا بگویید چه کاری انجام دهد…  (/ برای دستورات)" }) as HTMLTextAreaElement;
+/** The composer's textarea, created once: re-rendering must never throw away the caret or an IME composition. */
+let input: HTMLTextAreaElement | undefined;
+/** an IME (Persian keyboard, composing a word) is mid-composition: re-rendering now would cancel it */
+let composing = false;
+let pendingRender = false;
+/** the composer should take the caret after the next render (just opened, chat cleared, message sent) */
+let focusComposer = true;
+
+function inputElement(): HTMLTextAreaElement {
+  if (input) return input;
+  const ta = h("textarea", { id: "input", rows: "1", dir: "auto" }) as HTMLTextAreaElement;
   ta.value = vscode.getState()?.draft ?? "";
+  ta.addEventListener("compositionstart", () => (composing = true));
+  ta.addEventListener("compositionend", () => {
+    composing = false;
+    if (pendingRender) {
+      pendingRender = false;
+      render();
+    }
+  });
   ta.oninput = () => {
     autosize(ta);
     saveDraft();
@@ -784,6 +882,12 @@ function composer(s: UiState): HTMLElement {
     }
   };
   setTimeout(() => autosize(ta));
+  return (input = ta);
+}
+
+function composer(s: UiState): HTMLElement {
+  const ta = inputElement();
+  ta.placeholder = s.busy ? "در حال کار… (پیام بعدی پس از پایان ارسال می‌شود)" : "از هوشی بپرسید یا بگویید چه کاری انجام دهد…  (/ برای دستورات)";
 
   const plus = h("button", { class: "icon pill-icon", title: "پیوست", "data-menu": "plus" });
   plus.append(icon("plus"));
@@ -1073,6 +1177,7 @@ function submit(): void {
   saveDraft();
   autosize(ta);
   renderSlashMenu(ta);
+  focusComposer = true;
   const slash = text.match(/^\/([a-z]+)(?:\s+([\s\S]*))?$/i);
   const cmd = slash && SLASH_COMMANDS.find((c) => c.name.toLowerCase() === slash[1].toLowerCase());
   if (cmd) return runSlash(cmd.name, (slash![2] ?? "").trim());

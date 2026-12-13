@@ -24,6 +24,8 @@ export interface UiMessage {
   notice?: string;
   /** pictures attached to this user message, as data: URLs (shown as thumbnails) */
   pictures?: string[];
+  /** typed while the agent was working: the next request will carry it */
+  queued?: boolean;
 }
 
 export interface UiToolStep {
@@ -114,6 +116,20 @@ export interface UiState {
   /** running cost (Toman) of this VS Code session */
   session?: string;
   compacting: boolean;
+  /** agents working in other conversations right now (this one, if busy, is the visible chat) */
+  tasks: UiTask[];
+}
+
+/** A conversation the agent is still working on in the background. */
+export interface UiTask {
+  conversationId: string;
+  title: string;
+  /** when this run started (epoch ms) */
+  startedAt: number;
+  /** tool steps finished so far in this run */
+  steps: number;
+  /** the agent is blocked waiting for an approval in that conversation */
+  waiting?: boolean;
 }
 
 export const SLASH_COMMANDS: { name: string; args?: string; description: string }[] = [

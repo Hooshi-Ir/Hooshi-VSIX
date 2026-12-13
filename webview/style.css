@@ -317,3 +317,29 @@ button:disabled { opacity: 0.4; cursor: default; }
 .bar-fill { height: 100%; background: var(--brand); }
 .bar-fill.low { background: var(--vscode-errorForeground, #f14c4c); }
 .window + .window { margin-top: 8px; }
+
+/* background agents at work in other conversations */
+.tasks {
+  display: flex; flex-direction: column; gap: 2px; padding: 4px 6px;
+  border-bottom: 1px solid var(--vscode-panel-border, #8884);
+  background: var(--vscode-editorWidget-background, var(--vscode-input-background));
+  font-size: 0.9em; max-height: 30vh; overflow-y: auto;
+}
+.tasks-head { color: var(--vscode-descriptionForeground); padding: 0 4px 2px; font-size: 0.9em; }
+.task {
+  display: flex; align-items: center; gap: 6px; padding: 3px 6px; border: 0; border-radius: 4px;
+  background: transparent; color: inherit; text-align: start; width: 100%;
+}
+.task:hover { background: var(--vscode-list-hoverBackground); }
+.task-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-meta { color: var(--vscode-descriptionForeground); font-size: 0.9em; white-space: nowrap; }
+.task-spin {
+  width: 10px; height: 10px; border-radius: 50%; flex: none;
+  border: 1.5px solid var(--brand); border-top-color: transparent;
+  animation: task-spin 0.9s linear infinite;
+}
+@keyframes task-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .task-spin { animation: none; } }
+.task.waiting .task-meta { color: var(--vscode-editorWarning-foreground, #d7a12c); }
+.task-wait { flex: none; font-size: 0.9em; }
+.msg.user .meta.queued { opacity: 0.7; font-size: 0.85em; margin-top: 2px; }

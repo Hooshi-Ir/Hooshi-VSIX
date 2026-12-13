@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { AccountInfo, ChatResult, HooshiError, ModelInfo, parsePlanUsage, subscriptionAccount, walletAccount } from "./api";
+import { AccountInfo, ChatResult, HooshiError, ModelInfo, parsePlanUsage, subscriptionAccount, VERSION, walletAccount } from "./api";
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
 
@@ -54,20 +54,39 @@ export class ModelStore implements vscode.Disposable {
       return;
     }
     const [models, account] = await Promise.allSettled([this.auth.client.listModels(cred.mode), this.auth.client.account(cred.mode)]);
-    if (models.status === "fulfilled") this.models = models.value;
+    let admin: string | undefined;
+    if (models.status === "fulfilled") {
+      this.models = models.value.models;
+      admin = await this.applyAdminDefault(models.value.defaultModel, models.value.forceDefault);
+    }
     if (account.status === "fulfilled") {
       this.account = account.value;
       this.accountError = undefined;
     } else {
       this.accountError = (account.reason as Error).message;
     }
-    // selected model no longer available → first allowed one
+    // selected model no longer available → the admin default, else the first allowed one
     const cur = this.models.find((m) => m.id === this.current);
     if (this.models.length && (!cur || !cur.allowed)) {
-      const fallback = this.models.find((m) => m.id === config.defaultModel() && m.allowed) ?? this.models.find((m) => m.allowed);
+      const fallback = this.models.find((m) => m.id === (admin ?? config.defaultModel()) && m.allowed) ?? this.models.find((m) => m.allowed);
       if (fallback) await this.ctx.globalState.update(MODEL_KEY, fallback.id);
     }
     this.emitter.fire();
+  }
+
+  /**
+   * The admin's default model for the extension: applied on the first run after install or after the
+   * extension version changes, and on every start when the admin asked for it. A model the user picked
+   * in between is kept otherwise. Returns the admin default when it should win.
+   */
+  private async applyAdminDefault(def?: string, force?: boolean): Promise<string | undefined> {
+    if (!def) return undefined;
+    const key = "hooshi.defaultModelApplied";
+    const stamp = `${def}@${VERSION}`;
+    if (!force && this.ctx.globalState.get<string>(key) === stamp) return undefined;
+    await this.ctx.globalState.update(MODEL_KEY, def);
+    await this.ctx.globalState.update(key, stamp);
+    return def;
   }
 
   /** Update plan windows / wallet balance from a chat response's metadata (no extra request). */

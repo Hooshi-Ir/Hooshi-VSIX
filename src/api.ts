@@ -320,11 +320,11 @@ export class HooshiClient {
 
   // ------------------------------------------------------------------ endpoints
 
-  async listModels(mode: Mode): Promise<ModelInfo[]> {
+  async listModels(mode: Mode): Promise<IdeModelList> {
     if (mode === "account") {
       return parseIdeModels(await this.json<IdeModels>("/api/ide/models"));
     }
-    return parseV1Models(await this.json<V1Models>("/v1/models", { auth: false }));
+    return { models: parseV1Models(await this.json<V1Models>("/v1/models", { auth: false })) };
   }
 
   async account(mode: Mode): Promise<AccountInfo> {
@@ -569,10 +569,21 @@ export interface IdeModels {
     context_window?: number; max_output?: number; capabilities?: string[];
     price?: { unit?: string; input?: number; output?: number; cached_input?: number };
   }[];
+  /** model the admin picked for the extension (first run / after an update), when it is available to this user */
+  default_model?: string | null;
+  /** the admin wants this model every time the extension starts, whatever the user picked */
+  force_default_model?: boolean;
 }
 
-export function parseIdeModels(r: IdeModels): ModelInfo[] {
-  return (r.data ?? []).map((m) => {
+/** The model list plus what the admin picked as the extension's default. */
+export interface IdeModelList {
+  models: ModelInfo[];
+  defaultModel?: string;
+  forceDefault?: boolean;
+}
+
+export function parseIdeModels(r: IdeModels): IdeModelList {
+  const models = (r.data ?? []).map((m) => {
     const price: ModelPrice | undefined = m.price
       ? { unit: m.price.unit ?? "1M_tokens", input: num(m.price.input), output: num(m.price.output), cachedInput: num(m.price.cached_input) }
       : undefined;
@@ -588,6 +599,8 @@ export function parseIdeModels(r: IdeModels): ModelInfo[] {
       hint: m.allowed === false ? "در پلن شما نیست" : priceHint(price),
     };
   });
+  const def = r.default_model && models.some((m) => m.id === r.default_model) ? r.default_model : undefined;
+  return { models, defaultModel: def, forceDefault: !!r.force_default_model && !!def };
 }
 
 function num(v: unknown): number | undefined {
