@@ -1,5 +1,8 @@
 import { config } from "./config";
 import { describeNetworkError, errorChain, RETRY_DELAY_MS, shouldRetry } from "./net";
+
+/** how many times a "too many requests in flight" refusal is retried before it becomes an error */
+const BUSY_RETRIES = 4;
 import type { UiUsage } from "./protocol";
 import { readSse } from "./sse";
 import { IdeUsageResponse, normalizeIdeUsage, normalizeV1Usage, parsePlanUsage, PlanUsage, RawPlanUsage, UsageWindow, V1UsageResponse } from "./usage";
@@ -238,6 +241,10 @@ export class HooshiClient {
   // ------------------------------------------------------------------ http
 
   private async request(path: string, init: RequestInit & { auth?: boolean } = {}, retried = false): Promise<Response> {
+    return this.requestOnce(path, init, retried);
+  }
+
+  private async requestOnce(path: string, init: RequestInit & { auth?: boolean }, retried: boolean): Promise<Response> {
     const headers: Record<string, string> = { Accept: "application/json", "User-Agent": USER_AGENT, ...(init.headers as Record<string, string>) };
     let cred: Credential | undefined;
     if (init.auth !== false) {
@@ -247,7 +254,7 @@ export class HooshiClient {
       if (cred.mode === "account") Object.assign(headers, this.deviceHeaders());
     }
     if (init.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
-    const res = await this.fetchWithRetry(path, { ...init, headers });
+    const res = await this.fetchBusyRetry(path, { ...init, headers });
     if (res.status === 401 && cred?.mode === "account" && !retried) {
       // access tokens live an hour: refresh once and retry, unless the server revoked the session
       const code = await peekCode(res);
@@ -283,6 +290,25 @@ export class HooshiClient {
         }
         throw networkError(e);
       }
+    }
+  }
+
+  /** fetch + the busy retry: a request refused while too many are in flight clears by itself in seconds. */
+  private async fetchBusyRetry(path: string, init: RequestInit): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      const res = await this.fetchWithRetry(path, init);
+      if (res.status !== 429 || attempt >= BUSY_RETRIES) return res;
+      let code: string | undefined;
+      try {
+        code = ((await res.clone().json()) as { error?: { code?: string } }).error?.code;
+      } catch {
+        return res;
+      }
+      if (code !== "too_many_concurrent") return res;
+      const wait = Math.min(5000, Math.max(500, Number(res.headers.get("Retry-After") ?? 2) * 1000));
+      this.log(`[net] ${path} busy (too_many_concurrent); retrying in ${wait}ms`);
+      await delay(wait, init.signal ?? undefined);
+      if (init.signal?.aborted) return res;
     }
   }
 
@@ -345,7 +371,7 @@ export class HooshiClient {
 
   /** Validate an API key without storing it. */
   async checkApiKey(key: string): Promise<{ balance: number; minRequired: number }> {
-    const res = await this.fetchWithRetry("/v1/balance", { headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "User-Agent": USER_AGENT } });
+    const res = await this.fetchBusyRetry("/v1/balance", { headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "User-Agent": USER_AGENT } });
     if (!res.ok) throw await this.toError(res);
     const b = (await res.json()) as { balance: number; min_required?: number };
     return { balance: b.balance, minRequired: b.min_required ?? 0 };

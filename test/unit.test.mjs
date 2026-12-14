@@ -515,3 +515,31 @@ test("context budget: the reply always has room, and compaction starts before th
   assert.equal(fitToBudget([100, 100, 100, 100], 250, 1), 2);
   assert.equal(fitToBudget([10, 10, 10], 1000, 1), 0);
 });
+
+test("a request refused as busy is retried instead of failing the chat", async () => {
+  const { HooshiClient } = require("../out-test/api.js");
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    if (calls < 3) {
+      return new Response(JSON.stringify({ error: { code: "too_many_concurrent", message: "busy" } }), {
+        status: 429,
+        headers: { "content-type": "application/json", "Retry-After": "0.1" },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    const client = new HooshiClient({
+      credential: async () => ({ mode: "apikey", token: "hk-abcdefghijklmnopqrstuvwxyz" }),
+      refresh: async () => false,
+      onUnauthorized: () => {},
+      deviceId: "d",
+    });
+    const res = await client.checkApiKey("hk-abcdefghijklmnopqrstuvwxyz");
+    assert.equal(calls, 3, "it waited and tried again rather than surfacing the 429");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

@@ -110,6 +110,8 @@ async function sendFiles(files: File[]): Promise<void> {
 let state: UiState | undefined;
 let showHistory = false;
 let showUsage = false;
+/** the full «ایجنت‌ها» view is open */
+let showAgents = false;
 let usage: { data?: UiUsage; error?: string; loading?: boolean } = {};
 /** tool steps the user expanded (kept across re-renders) */
 const openSteps = new Set<string>();
@@ -226,7 +228,7 @@ function render(): void {
   uiShell.topbar.replaceChildren(...bar.childNodes);
   const tasks = tasksBar(state);
   uiShell.tasks.replaceChildren(...(tasks ? [tasks] : []));
-  uiShell.body.replaceChildren(showUsage ? usagePanel() : showHistory ? historyPanel(state) : messagesView(state));
+  uiShell.body.replaceChildren(showAgents ? agentsView2(state) : showUsage ? usagePanel() : showHistory ? historyPanel(state) : messagesView(state));
   const plan = planActions(state);
   uiShell.plan.replaceChildren(...(plan ? [plan] : []));
   uiShell.footer.replaceChildren(footer(state));
@@ -367,6 +369,88 @@ function tasksBar(s: UiState): HTMLElement | undefined {
     return row;
   });
   return h("div", { class: "tasks", dir: "rtl" }, h("div", { class: "tasks-head" }, h("span", {}, `🤖 ${fa(s.tasks.length)} ایجنت در حال کار`)), ...rows);
+}
+
+// ---------------------------------------------------------------- the full agents view
+
+const faDur = (ms: number) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${fa(s)} ثانیه` : `${fa(Math.floor(s / 60))}:${String(s % 60).padStart(2, "0")} دقیقه`;
+};
+
+/**
+ * The «ایجنت‌ها» panel: one card per agent with its task, live activity, files, report and result, grouped
+ * by the spawn it came from, so the whole fan-out reads as one picture.
+ */
+function agentsView2(s: UiState): HTMLElement {
+  const box = h("div", { class: "agents-view", id: "messages", dir: "rtl" });
+  const close = h("button", { class: "link" }, "بازگشت به گفتگو");
+  close.onclick = () => {
+    showAgents = false;
+    render();
+  };
+  if (!s.agents.length) {
+    box.append(h("div", { class: "section-title row" }, h("span", {}, "ایجنت‌ها"), h("span", { class: "spacer" }), close));
+    box.append(h("p", { class: "hint" }, "در این گفتگو هنوز ایجنتی ساخته نشده. هوشی وقتی کار به چند بخش مستقل تقسیم شود، خودش چند ایجنت موازی می‌سازد."));
+    return box;
+  }
+  const groups = new Map<string, UiSubagent[]>();
+  for (const a of s.agents) {
+    const k = a.group ?? a.id;
+    groups.set(k, [...(groups.get(k) ?? []), a]);
+  }
+  const running = s.agents.filter((a) => a.status === "running" || a.status === "awaiting").length;
+  const done = s.agents.filter((a) => a.status === "ok").length;
+  const failed = s.agents.filter((a) => a.status === "error").length;
+  box.append(
+    h("div", { class: "section-title row" },
+      h("span", {}, "ایجنت‌های این گفتگو"),
+      h("span", { class: "spacer" }),
+      running ? h("span", { class: "agents-count run" }, `${fa(running)} در حال کار`) : undefined,
+      h("span", { class: "agents-count ok" }, `${fa(done)} موفق`),
+      failed ? h("span", { class: "agents-count err" }, `${fa(failed)} خطا`) : undefined,
+      close,
+    ),
+  );
+  for (const agents of groups.values()) {
+    const okCount = agents.filter((a) => a.status === "ok").length;
+    const card = h("div", { class: "agents-group" },
+      h("div", { class: "agents-group-head" },
+        h("span", { class: "agents-group-title" }, `اجرای موازی · ${fa(agents.length)} ایجنت`),
+        h("span", { class: "spacer" }),
+        h("span", { class: "agents-count" }, `${fa(okCount)}/${fa(agents.length)} موفق`),
+      ),
+    );
+    for (const a of agents) {
+      const icon = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "⋯";
+      const elapsed = a.startedAt ? (a.endedAt ?? Date.now()) - a.startedAt : 0;
+      const head = h("details", { class: `agent-card ${a.status}`, open: a.status === "running" || a.status === "awaiting" ? true : undefined },
+        h("summary", {},
+          h("span", { class: `agent-icon ${a.status}` }, icon),
+          h("span", { class: "agent-title", dir: "auto" }, a.title),
+          h("span", { class: "spacer" }),
+          a.files?.length ? h("span", { class: "agent-badge" }, `${fa(a.files.length)} فایل`) : undefined,
+          h("span", { class: "agent-badge" }, `${fa(a.steps)} فراخوانی`),
+          elapsed ? h("span", { class: "agent-badge muted" }, faDur(elapsed)) : undefined,
+        ),
+      );
+      if (a.task) head.append(h("div", { class: "agent-task" }, h("span", { class: "agent-label" }, "وظیفه"), h("div", { class: "agent-task-text", dir: "auto" }, a.task)));
+      if (a.status === "running" && a.last) head.append(h("div", { class: "agent-now" }, h("span", { class: "agent-label" }, "الان"), h("div", { dir: "auto" }, a.last)));
+      if (a.approval && a.approval.kind !== "edit") head.append(agentApproval(a.approval));
+      if (a.files?.length) {
+        head.append(h("div", { class: "agent-block" }, h("div", { class: "agent-label" }, "فایل‌های تغییرکرده"),
+          h("div", { class: "agent-files" }, ...a.files.map((f) => h("span", { class: "chip static", dir: "ltr" }, f)))));
+      }
+      if (a.report) head.append(h("div", { class: "agent-block" }, h("div", { class: "agent-label" }, a.status === "ok" ? "گزارش" : "نتیجه"),
+        a.report.length > 40
+          ? h("details", { class: "agent-report" }, h("summary", {}, "نمایش متن"), h("div", { class: "markdown", dir: "auto", html: false }, a.report))
+          : h("div", { class: "agent-report-text", dir: "auto" }, a.report)));
+      if (a.model) head.append(h("div", { class: "agent-foot" }, h("span", { class: "hint inline" }, `مدل: ${a.model}`)));
+      card.append(head);
+    }
+    box.append(card);
+  }
+  return box;
 }
 
 function topBar(): HTMLElement {
@@ -735,7 +819,8 @@ const TOOL_LABELS: Record<string, string> = {
  * and how it ended. Hidden when there are none.
  */
 function agentsPanel(s: UiState): HTMLElement | undefined {
-  if (!s.agents.length) return undefined;
+  // while agents work, a compact strip is useful at a glance; once they are done the «ایجنت‌ها» button holds the detail
+  if (!s.agents.some((a) => a.status === "running" || a.status === "awaiting")) return undefined;
   const running = s.agents.filter((a) => a.status === "running" || a.status === "awaiting").length;
   const ok = s.agents.filter((a) => a.status === "ok").length;
   const failed = s.agents.filter((a) => a.status === "error").length;
@@ -992,6 +1077,8 @@ interface Composer {
   modelName: HTMLElement;
   modelSub: HTMLElement;
   modePill: HTMLElement;
+  agentsPill: HTMLElement;
+  agentsPillCount: HTMLElement;
   modeLabel: HTMLElement;
   action: HTMLButtonElement;
   chipBox: HTMLElement;
@@ -1019,15 +1106,25 @@ function buildComposer(): HTMLElement {
   const modePill = h("button", { class: "pill mode-pill", "data-menu": "mode" }, modeIcon, modeLabel);
   modePill.onclick = () => toggleMenu("mode");
 
+  const agentsPillCount = h("span", { class: "agents-pill-count", hidden: true });
+  const agentsPill = h("button", { class: "pill agents-pill", title: "ایجنت‌ها: وضعیت و جزئیات ایجنت‌های این گفتگو", "data-menu": "agents" });
+  agentsPill.append(h("span", { class: "agents-pill-dot" }), h("span", {}, "ایجنت‌ها"), agentsPillCount);
+  agentsPill.onclick = () => {
+    showAgents = !showAgents;
+    showHistory = false;
+    showUsage = false;
+    render();
+  };
+
   const action = h("button", { class: "send" }) as HTMLButtonElement;
   action.onclick = () => (state?.busy ? send({ type: "stop" }) : submit());
 
-  const bar = h("div", { class: "composer-bar", dir: "rtl" }, plus, slash, modelPill, h("span", { class: "spacer" }), modePill, action);
+  const bar = h("div", { class: "composer-bar", dir: "rtl" }, plus, slash, modelPill, h("span", { class: "spacer" }), agentsPill, modePill, action);
   const chipBox = h("div", { class: "chips", id: "chips" });
   const slashBox = h("div", { class: "slash-menu", id: "slash" });
   const menuBox = h("div", { id: "menu" });
   const wrap = h("div", { class: "composer" }, slashBox, menuBox, h("div", { class: "composer-box" }, chipBox, ta, bar));
-  composerUi = { wrap, modelName, modelSub, modePill, modeLabel, action, chipBox, slashBox, menuBox };
+  composerUi = { wrap, modelName, modelSub, modePill, agentsPill, agentsPillCount, modeLabel, action, chipBox, slashBox, menuBox };
   return wrap;
 }
 
@@ -1054,6 +1151,16 @@ function updateComposer(s: UiState): void {
   } else if (!holder.firstElementChild) {
     holder.replaceChildren(icon(iconName));
   }
+
+  const running = s.agents.filter((a) => a.status === "running" || a.status === "awaiting").length;
+  c.agentsPill.hidden = !s.agents.length;
+  c.agentsPill.classList.toggle("on", showAgents);
+  c.agentsPill.classList.toggle("busy", running > 0);
+  c.agentsPillCount.hidden = !running;
+  c.agentsPillCount.textContent = running ? fa(running) : "";
+  c.agentsPill.title = s.agents.length
+    ? `ایجنت‌ها (${fa(s.agents.length)}${running ? `، ${fa(running)} در حال کار` : ""})`
+    : "ایجنت‌ها";
 
   c.action.className = `send${s.busy ? " stop" : ""}`;
   c.action.title = s.busy ? "توقف" : "ارسال (Enter)";

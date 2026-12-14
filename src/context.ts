@@ -67,9 +67,12 @@ export function compactionSplit(items: CompactionItem[], keep = 4, slack = 4): n
  * Tokens the conversation may take: the window minus the room the reply needs. The reply is capped at
  * `maxOutput` but models also reserve a slice of the window for it, so never let the prompt fill past BUDGET_RATIO.
  */
-export function contextBudget(window: number, maxOutput: number): number {
+export function contextBudget(window: number, maxOutput: number, limit = 0): number {
   const reserve = Math.max(1024, Math.min(maxOutput, Math.floor(window / 4)));
-  return Math.max(1024, Math.floor(window * BUDGET_RATIO) - reserve);
+  const room = Math.max(1024, Math.floor(window * BUDGET_RATIO) - reserve);
+  // a model with a 1M window is not worth filling to the brim: past this cap the answer gets slower and
+  // pricier without getting better, so the user can set a smaller budget (0 = use the whole window)
+  return limit > 0 ? Math.min(room, Math.max(1024, limit)) : room;
 }
 
 /** Drop the oldest entries until the estimate fits `budget`; never drops the last `minKeep`. Returns the start index. */

@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { ChatMessage, ChatResult, HooshiError, ToolCall } from "./api";
+import { ChatMessage, ChatResult, HooshiError, ToolCall, ToolDefinition } from "./api";
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
 import {
@@ -46,6 +46,10 @@ const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
 const MAX_SNIFF_BYTES = 2_000_000;
 /** a sub-agent stops after this many tool calls (it is a helper, not a runaway) */
 const SUBAGENT_MAX_CALLS = 60;
+/** the API rejects a longer message list (config('hooshi.ide.max_messages') = 600); leave headroom */
+const MAX_REQUEST_MESSAGES = 500;
+/** in-flight sub-agent requests; the API allows 3 per account and refuses more with 429 */
+const SUBAGENT_CONCURRENCY = 3;
 
 /** tool names in the agents list (the chat has its own labels) */
 const TOOL_NAMES_FA: Record<string, string> = {
@@ -809,7 +813,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const info = this.models.currentInfo();
     const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
     const maxOut = Math.min(config.maxTokens(), info?.maxOutput || config.maxTokens());
-    const budget = contextBudget(window, maxOut);
+    const budget = contextBudget(window, maxOut, config.compactAt());
     let start = fitToBudget(groups.map((g) => estimateMessages(g)), budget, 1);
     if (dropped) dropped.count = start;
     // the first message after the system prompt should be a user message
@@ -825,6 +829,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         else out.push({ ...msg });
       }
     }
+    // the API refuses more than this many messages; drop the oldest whole turns rather than fail the request
+    const cap = MAX_REQUEST_MESSAGES;
+    if (out.length > cap) {
+      let cut = 1;
+      while (cut < out.length && out.length - cut + 1 > cap) cut++;
+      // never start with a tool result: it belongs to the assistant turn above it
+      while (cut < out.length && out[cut].role === "tool") cut++;
+      if (dropped) dropped.count += cut - 1;
+      return [out[0], ...out.slice(cut)];
+    }
     return out;
   }
 
@@ -839,7 +853,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const info = this.models.currentInfo();
     const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
     const maxOut = Math.min(config.maxTokens(), info?.maxOutput || config.maxTokens());
-    return contextBudget(window, maxOut);
+    return contextBudget(window, maxOut, config.compactAt());
   }
 
   private redact(text: string, token?: string): string {
@@ -875,7 +889,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     try {
       if (config.autoCompact()) {
         const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
-        if (this.estimateContext(agent, conv) > window * AUTO_COMPACT_RATIO) {
+        // the user's cap wins; otherwise start a little before the model window is full
+        const at = config.compactAt() > 0 ? config.compactAt() : window * AUTO_COMPACT_RATIO;
+        if (this.estimateContext(agent, conv) > at) {
           await this.compact(undefined, signal, conv).catch((e) => {
             this.log.appendLine(`[compact] auto-compact failed: ${(e as Error).message}`);
             // never lose the beginning of the chat quietly: say it out loud when summarising did not work
@@ -1092,7 +1108,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
    * are shared, so several agents editing the workspace still go through the same diff review.
    */
   private async spawnAgents(step: UiToolStep, agents: AgentSpec[], signal: AbortSignal): Promise<AgentResult[]> {
-    step.agents = agents.map((a, i) => ({ id: `${step.id}-${i}`, title: a.title || `ایجنت ${fa(i + 1)}`, status: "running", steps: 0 }));
+    const started = Date.now();
+    step.agents = agents.map((a, i) => ({ id: `${step.id}-${i}`, title: a.title || `ایجنت ${fa(i + 1)}`, task: a.task, group: step.id, status: "running", steps: 0, startedAt: started, files: [] }));
     this.schedulePush();
     const model = this.models.current;
     const effort = reasoningEffortParam(this.effort, this.models.currentInfo()?.capabilities);
@@ -1100,9 +1117,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const cred = await this.auth.credential();
     if (!cred) return agents.map((a) => ({ title: a.title, ok: false, output: "خطا: به حساب هوشی متصل نیستید.", rounds: 0, steps: 0, files: [] }));
 
+    // the API allows a few in-flight requests per account; more than that is refused with 429, which used to
+    // show up as failed agents. Run the batch through a slot queue instead of firing all of them at once.
+    const slots = Math.max(1, Math.min(agents.length, SUBAGENT_CONCURRENCY));
+    let active = 0;
+    const waiters: (() => void)[] = [];
+    const acquire = async () => {
+      if (active < slots) {
+        active++;
+        return;
+      }
+      await new Promise<void>((r) => waiters.push(r));
+      active++;
+    };
+    const releaseSlot = () => {
+      active--;
+      waiters.shift()?.();
+    };
+
     return Promise.all(
       agents.map(async (spec, i): Promise<AgentResult> => {
+        await acquire();
+        try {
+          return await this.runSubAgent(spec, i, { step, model, effort, tools, cred, signal });
+        } finally {
+          releaseSlot();
+        }
+      }),
+    );
+  }
+
+  /** One sub-agent's whole model loop; the caller has reserved a request slot for it. */
+  private async runSubAgent(
+    spec: AgentSpec,
+    i: number,
+    ctx: { step: UiToolStep; model: string; effort?: string; tools: ToolDefinition[]; cred: { mode: "account" | "apikey"; token: string }; signal: AbortSignal },
+  ): Promise<AgentResult> {
+    const { step, model, effort, tools, cred, signal } = ctx;
+    {
         const ui = step.agents![i];
+        ui.model = this.models.displayName(model);
         const files = new Set<string>();
         const messages: ChatMessage[] = [
           { role: "system", content: subagentSystemPrompt(this.roots().map((r) => r.name)) },
@@ -1118,6 +1172,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
             rounds++;
             if (!result.toolCalls.length) {
               ui.status = "ok";
+              ui.endedAt = Date.now();
+              ui.files = [...files];
+              ui.report = result.content;
+              ui.last = undefined;
               this.schedulePush();
               return { title: spec.title, ok: true, output: result.content, rounds, steps: calls, files: [...files] };
             }
@@ -1134,7 +1192,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
                 const host = this.subAgentHost(step, sub, signal, ui.id);
                 const outcome = await runTool(host, call.function.name, args);
                 output = this.redact(outcome.output, cred.token);
-                if (isWriteTool(call.function.name) && typeof args.path === "string") files.add(args.path);
+                if (isWriteTool(call.function.name) && typeof args.path === "string") {
+                  files.add(args.path);
+                  ui.files = [...files];
+                }
               }
               calls++;
               ui.steps = calls;
@@ -1144,7 +1205,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
             }
             if (calls > SUBAGENT_MAX_CALLS) {
               ui.status = "error";
+              ui.endedAt = Date.now();
+              ui.files = [...files];
               ui.last = `به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید`;
+              ui.report = `به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید. فایل‌های تغییرکرده: ${[...files].join(", ") || "هیچ"}`;
               this.schedulePush();
               return { title: spec.title, ok: false, output: `این ایجنت به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید؛ کاری که تا اینجا کرده: ${[...files].join(", ") || "بدون تغییر فایل"}.`, rounds, steps: calls, files: [...files] };
             }
@@ -1152,15 +1216,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         } catch (e) {
           ui.status = "error";
           ui.approval = undefined;
+          ui.endedAt = Date.now();
+          ui.files = [...files];
           const msg = signal.aborted ? "متوقف شد." : (e as Error).message;
+          ui.report = `خطا: ${msg}`;
           ui.last = msg.slice(0, 160);
           // one agent failing must not leave the others running forever
           if (!signal.aborted) this.log.appendLine(`[agent] «${spec.title}» failed: ${msg}`);
           this.schedulePush();
           return { title: spec.title, ok: false, output: `خطا: ${msg}`, rounds, steps: calls, files: [...files] };
         }
-      }),
-    );
+    }
   }
 
   /** Tools for one sub-agent step: same workspace and approvals, but progress is reported on the spawn step. */

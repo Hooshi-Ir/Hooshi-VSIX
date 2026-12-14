@@ -46,11 +46,24 @@ export interface UiToolStep {
 export interface UiSubagent {
   id: string;
   title: string;
+  /** the task it was given, in full */
+  task?: string;
   status: "running" | "ok" | "error" | "awaiting";
   /** tool calls it has made so far */
   steps: number;
   /** what it is doing right now (a file, a command, a search…) */
   last?: string;
+  /** when it started / finished (epoch ms) */
+  startedAt?: number;
+  endedAt?: number;
+  /** files it created or edited */
+  files?: string[];
+  /** its final report, once it is done */
+  report?: string;
+  /** the model it runs on */
+  model?: string;
+  /** which spawn_agents call started it (agents from the same batch are siblings) */
+  group?: string;
   /** set while it waits for the user (id = the step the decision is sent to) */
   approval?: { kind: "edit" | "command" | "secret"; detail: string; id: string };
 }

@@ -2,7 +2,7 @@
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
   "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT و Gemini داخل VS Code؛ با اشتراک هوشی یا کلید API.",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
@@ -468,6 +468,13 @@
           "default": true,
           "description": "نمایش متن «روند فکر کردن» مدل‌های استدلالی در چت.",
           "order": 23
+        },
+        "hooshi.compactAt": {
+          "type": "number",
+          "default": 250000,
+          "minimum": 0,
+          "description": "سقف فشرده‌سازی: وقتی حجم گفتگو از این تعداد توکن بگذرد، بخش قدیمی‌تر خودکار خلاصه می‌شود و هیچ درخواستی بیشتر از این مقدار توکن نمی‌فرستد. مستقل از این‌که پنجرهٔ مدل چقدر بزرگ باشد (۰ = از روی پنجرهٔ مدل حساب شود).",
+          "order": 24
         },
         "hooshi.autoCompact": {
           "type": "boolean",

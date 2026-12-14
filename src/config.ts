@@ -13,6 +13,8 @@ export const config = {
   systemPrompt: () => cfg().get<string>("systemPrompt") || "",
   showReasoning: () => cfg().get<boolean>("showReasoning") ?? true,
   autoCompact: () => cfg().get<boolean>("autoCompact") ?? true,
+  /** once the chat passes this many tokens it is compacted, and no request carries more (0 = derive from the model window) */
+  compactAt: () => Math.max(0, cfg().get<number>("compactAt") ?? 250_000),
   agent: {
     enabled: () => cfg().get<boolean>("agent.enabled") ?? true,
     allowedCommands: () => (cfg().get<string[]>("agent.allowedCommands") ?? []).filter((c) => typeof c === "string" && c.trim()),
