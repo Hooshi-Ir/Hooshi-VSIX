@@ -354,3 +354,8 @@ button:disabled { opacity: 0.4; cursor: default; }
 .agent-title { font-weight: 600; }
 .agent-meta { color: var(--vscode-descriptionForeground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-approval { margin: 2px 0 6px 12px; }
+
+/* permanent frame: the composer never moves, so the caret never leaves it */
+#topbar, #tasks, #plan, #footer, #reason { flex: none; }
+#body { min-height: 0; }
+#footer .footer { padding: 0 10px 4px; }

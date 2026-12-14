@@ -179,43 +179,76 @@ function h(tag: string, attrs: Record<string, string | boolean | undefined> = {}
   return el;
 }
 
+/**
+ * The screen is built once and only its parts are refreshed. Rebuilding it on every state push used to
+ * detach the composer's textarea from the document, which blurs it — that is why the caret jumped out of
+ * the box while a reply streamed, when the language was switched, or when a menu was clicked.
+ */
+interface UiShell {
+  root: HTMLElement;
+  topbar: HTMLElement;
+  tasks: HTMLElement;
+  body: HTMLElement;
+  plan: HTMLElement;
+  footer: HTMLElement;
+  reason: HTMLElement;
+}
+let uiShell: UiShell | undefined;
+
 function render(): void {
   if (!state) return;
-  // typing a word with an IME (Persian keyboards compose letters) must not be interrupted: paint after it ends
   if (composing) {
     pendingRender = true;
     return;
   }
-  const hadFocus = document.activeElement === input;
-  const caret = hadFocus && input ? { start: input.selectionStart, end: input.selectionEnd, scroll: input.scrollTop } : undefined;
+  if (!state.signedIn) {
+    uiShell = undefined;
+    codeBlocks = [];
+    app.replaceChildren(signInScreen());
+    return;
+  }
   const list = document.getElementById("messages");
   const atBottom = nearBottom();
   const scrollTop = atBottom ? undefined : list?.scrollTop;
   const selected = selectionIn(list);
+
+  if (!uiShell || !app.contains(uiShell.root)) {
+    uiShell = buildShell();
+    app.replaceChildren(uiShell.root);
+    if (focusComposer) {
+      focusComposer = false;
+      inputElement().focus();
+    }
+  }
   codeBlocks = [];
-  // the textarea is a singleton that survives the rebuild, so focus and the caret never leave the composer
-  const shell = state.signedIn ? chatScreen(state) : signInScreen();
-  app.replaceChildren(shell);
+  const bar = topBar();
+  uiShell.topbar.replaceChildren(...bar.childNodes);
+  const tasks = tasksBar(state);
+  uiShell.tasks.replaceChildren(...(tasks ? [tasks] : []));
+  uiShell.body.replaceChildren(showUsage ? usagePanel() : showHistory ? historyPanel(state) : messagesView(state));
+  const plan = planActions(state);
+  uiShell.plan.replaceChildren(...(plan ? [plan] : []));
+  uiShell.footer.replaceChildren(footer(state));
+  updateComposer(state);
+  uiShell.reason.replaceChildren(...(!state.agent.enabled && state.agent.reason ? [agentReason(state)] : []));
   renderChips();
   stickyKey = "";
-  if (input && !shell.contains(input)) autosize(input);
   const next = document.getElementById("messages");
-  // reading a reply while it streams: keep the reading position and any selected text exactly where they were
   if (next) next.scrollTop = scrollTop ?? next.scrollHeight;
   restoreSelection(selected);
   updateStickyPrompt();
-  if (!state.signedIn) return;
-  if (input) {
-    if (caret) {
-      input.focus();
-      input.setSelectionRange(caret.start, caret.end);
-      input.scrollTop = caret.scroll;
-    } else if (focusComposer) {
-      // the panel just opened or a chat was cleared: put the caret where the user will type
-      focusComposer = false;
-      input.focus();
-    }
-  }
+}
+
+/** The permanent frame: top bar, task bar, transcript, composer and footer live here and never move. */
+function buildShell(): UiShell {
+  const topbar = h("div", { class: "topbar", id: "topbar" });
+  const tasks = h("div", { id: "tasks" });
+  const body = h("div", { class: "chat-body", id: "body" });
+  const plan = h("div", { id: "plan" });
+  const reason = h("div", { id: "reason" });
+  const footerSlot = h("div", { id: "footer" });
+  const root = h("div", { class: "chat" }, topbar, tasks, body, plan, buildComposer(), footerSlot, reason);
+  return { root, topbar, tasks, body, plan, footer: footerSlot, reason };
 }
 
 /** text selected in the transcript, kept across a rebuild (copying a reply while it streams) */
@@ -271,29 +304,6 @@ function signInScreen(): HTMLElement {
   );
 }
 
-function chatScreen(s: UiState): HTMLElement {
-  return h("div", { class: "chat" }, topBar(), tasksBar(s), showUsage ? usagePanel() : showHistory ? historyPanel(s) : messagesView(s), planActions(s), composer(s), footer(s));
-}
-
-/** Agents still working on other conversations; a click jumps to that conversation. */
-function tasksBar(s: UiState): HTMLElement | undefined {
-  if (!s.tasks.length) return undefined;
-  const rows = s.tasks.map((t) => {
-    const mins = Math.max(0, Math.floor((Date.now() - t.startedAt) / 60000));
-    const age = mins < 1 ? "الان" : `${fa(mins)} دقیقه`;
-    const row = h(
-      "button",
-      { class: `task${t.waiting ? " waiting" : ""}`, title: t.waiting ? "منتظر تأیید شماست — برای دیدن ادامهٔ کار کلیک کنید" : "رفتن به این گفتگو" },
-      h("span", { class: t.waiting ? "task-wait" : "task-spin", "aria-hidden": "true" }, t.waiting ? "⏸" : undefined),
-      h("span", { class: "task-title", dir: "auto" }, t.title),
-      h("span", { class: "task-meta" }, t.waiting ? "منتظر تأیید" : t.steps ? `${fa(t.steps)} مرحله · ${age}` : age),
-    );
-    row.onclick = () => send({ type: "loadConversation", id: t.conversationId });
-    return row;
-  });
-  return h("div", { class: "tasks", dir: "rtl" }, h("div", { class: "tasks-head" }, h("span", {}, `🤖 ${fa(s.tasks.length)} ایجنت در حال کار`)), ...rows);
-}
-
 // ------------------------------------------------------------------ icons (inline SVG, stroke style)
 
 const ICON_PATHS: Record<string, string> = {
@@ -334,6 +344,25 @@ function iconButton(name: string, title: string, onClick: () => void, active = f
   b.append(icon(name));
   b.onclick = onClick;
   return b;
+}
+
+/** Agents still working on other conversations; a click jumps to that conversation. */
+function tasksBar(s: UiState): HTMLElement | undefined {
+  if (!s.tasks.length) return undefined;
+  const rows = s.tasks.map((t) => {
+    const mins = Math.max(0, Math.floor((Date.now() - t.startedAt) / 60000));
+    const age = mins < 1 ? "الان" : `${fa(mins)} دقیقه`;
+    const row = h(
+      "button",
+      { class: `task${t.waiting ? " waiting" : ""}`, title: t.waiting ? "منتظر تأیید شماست — برای دیدن ادامهٔ کار کلیک کنید" : "رفتن به این گفتگو" },
+      h("span", { class: t.waiting ? "task-wait" : "task-spin", "aria-hidden": "true" }, t.waiting ? "⏸" : undefined),
+      h("span", { class: "task-title", dir: "auto" }, t.title),
+      h("span", { class: "task-meta" }, t.waiting ? "منتظر تأیید" : t.steps ? `${fa(t.steps)} مرحله · ${age}` : age),
+    );
+    row.onclick = () => send({ type: "loadConversation", id: t.conversationId });
+    return row;
+  });
+  return h("div", { class: "tasks", dir: "rtl" }, h("div", { class: "tasks-head" }, h("span", {}, `🤖 ${fa(s.tasks.length)} ایجنت در حال کار`)), ...rows);
 }
 
 function topBar(): HTMLElement {
@@ -910,10 +939,22 @@ function inputElement(): HTMLTextAreaElement {
   return (input = ta);
 }
 
-function composer(s: UiState): HTMLElement {
-  const ta = inputElement();
-  ta.placeholder = s.busy ? "در حال کار… (پیام بعدی پس از پایان ارسال می‌شود)" : "از هوشی بپرسید یا بگویید چه کاری انجام دهد…  (/ برای دستورات)";
+/** Built once. Only its labels change afterwards — never its nodes, or the caret would leave the textarea. */
+interface Composer {
+  wrap: HTMLElement;
+  modelName: HTMLElement;
+  modelSub: HTMLElement;
+  modePill: HTMLElement;
+  modeLabel: HTMLElement;
+  action: HTMLButtonElement;
+  chipBox: HTMLElement;
+  slashBox: HTMLElement;
+  menuBox: HTMLElement;
+}
+let composerUi: Composer | undefined;
 
+function buildComposer(): HTMLElement {
+  const ta = inputElement();
   const plus = h("button", { class: "icon pill-icon", title: "پیوست", "data-menu": "plus" });
   plus.append(icon("plus"));
   plus.onclick = () => toggleMenu("plus");
@@ -921,26 +962,60 @@ function composer(s: UiState): HTMLElement {
   slash.append(icon("slash"));
   slash.onclick = () => toggleMenu("slash");
 
-  const current = s.models.find((m) => m.id === s.model);
-  const modelPill = h("button", { class: "pill", title: "انتخاب مدل", "data-menu": "model", dir: "ltr" }, h("span", { class: "pill-name" }, current?.name ?? s.model.split("/").pop() ?? s.model));
-  if (s.showEffort && s.effort !== "auto") modelPill.append(h("span", { class: "pill-sub" }, effortLabel(s.effort)));
+  const modelName = h("span", { class: "pill-name" });
+  const modelSub = h("span", { class: "pill-sub" });
+  const modelPill = h("button", { class: "pill", title: "انتخاب مدل", "data-menu": "model", dir: "ltr" }, modelName, modelSub);
   modelPill.onclick = () => toggleMenu("model");
 
-  const mode = modeInfo(s.permissionMode);
-  const modePill = h("button", { class: `pill mode-pill${s.agent.enabled ? "" : " off"} mode-${s.permissionMode}`, title: s.agent.enabled ? `${mode.label}: ${mode.description} (Shift+Tab برای تغییر)` : s.agent.reason ?? "", "data-menu": "mode" });
-  modePill.append(icon(s.agent.enabled ? MODE_ICONS[s.permissionMode] : "chat"), h("span", {}, s.agent.enabled ? mode.label : "فقط چت"));
+  const modeLabel = h("span", {});
+  const modeIcon = h("span", { class: "mode-ic" });
+  const modePill = h("button", { class: "pill mode-pill", "data-menu": "mode" }, modeIcon, modeLabel);
   modePill.onclick = () => toggleMenu("mode");
 
-  const action = h("button", { class: `send${s.busy ? " stop" : ""}`, title: s.busy ? "توقف" : "ارسال (Enter)" });
-  action.append(icon(s.busy ? "stop" : "up"));
-  action.onclick = () => (s.busy ? send({ type: "stop" }) : submit());
+  const action = h("button", { class: "send" }) as HTMLButtonElement;
+  action.onclick = () => (state?.busy ? send({ type: "stop" }) : submit());
 
   const bar = h("div", { class: "composer-bar", dir: "rtl" }, plus, slash, modelPill, h("span", { class: "spacer" }), modePill, action);
-  const box = h("div", { class: "composer-box" }, h("div", { class: "chips", id: "chips" }), ta, bar);
-  const wrap = h("div", { class: "composer" }, h("div", { class: "slash-menu", id: "slash" }), h("div", { id: "menu" }), box);
-  if (!s.agent.enabled && s.agent.reason) wrap.append(agentReason(s));
-  setTimeout(renderMenu);
+  const chipBox = h("div", { class: "chips", id: "chips" });
+  const slashBox = h("div", { class: "slash-menu", id: "slash" });
+  const menuBox = h("div", { id: "menu" });
+  const wrap = h("div", { class: "composer" }, slashBox, menuBox, h("div", { class: "composer-box" }, chipBox, ta, bar));
+  composerUi = { wrap, modelName, modelSub, modePill, modeLabel, action, chipBox, slashBox, menuBox };
   return wrap;
+}
+
+/** Refresh what the composer shows without replacing a single node. */
+function updateComposer(s: UiState): void {
+  const c = composerUi;
+  if (!c) return;
+  const ta = inputElement();
+  ta.placeholder = s.busy ? "در حال کار… (پیام بعدی پس از پایان ارسال می‌شود)" : "از هوشی بپرسید یا بگویید چه کاری انجام دهد…  (/ برای دستورات)";
+
+  const current = s.models.find((m) => m.id === s.model);
+  c.modelName.textContent = current?.name ?? s.model.split("/").pop() ?? s.model;
+  c.modelSub.textContent = s.showEffort && s.effort !== "auto" ? effortLabel(s.effort) : "";
+
+  const mode = modeInfo(s.permissionMode);
+  c.modePill.className = `pill mode-pill${s.agent.enabled ? "" : " off"} mode-${s.permissionMode}`;
+  c.modePill.title = s.agent.enabled ? `${mode.label}: ${mode.description} (Shift+Tab برای تغییر)` : s.agent.reason ?? "";
+  c.modeLabel.textContent = s.agent.enabled ? mode.label : "فقط چت";
+  const iconName = s.agent.enabled ? MODE_ICONS[s.permissionMode] : "chat";
+  const holder = c.modePill.firstElementChild as HTMLElement;
+  if (holder.dataset.icon !== iconName) {
+    holder.dataset.icon = iconName;
+    holder.replaceChildren(icon(iconName));
+  } else if (!holder.firstElementChild) {
+    holder.replaceChildren(icon(iconName));
+  }
+
+  c.action.className = `send${s.busy ? " stop" : ""}`;
+  c.action.title = s.busy ? "توقف" : "ارسال (Enter)";
+  const want = s.busy ? "stop" : "up";
+  if (c.action.dataset.icon !== want) {
+    c.action.dataset.icon = want;
+    c.action.replaceChildren(icon(want));
+  }
+  setTimeout(renderMenu);
 }
 
 function agentReason(s: UiState): HTMLElement {
