@@ -359,3 +359,21 @@ button:disabled { opacity: 0.4; cursor: default; }
 #topbar, #tasks, #plan, #footer, #reason { flex: none; }
 #body { min-height: 0; }
 #footer .footer { padding: 0 10px 4px; }
+
+/* sub-agents of this conversation: a real panel, not a step hidden in the transcript */
+#agents:empty { display: none; }
+.agents-panel {
+  margin: 0 8px 4px; border: 1px solid var(--vscode-panel-border, #8884); border-radius: var(--radius);
+  background: var(--vscode-editorWidget-background, var(--vscode-input-background)); font-size: 0.9em;
+  max-height: 30vh; overflow-y: auto;
+}
+.agents-head {
+  display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px 8px;
+  background: transparent; border: 0; color: inherit; font-weight: 600; text-align: start;
+}
+.agents-head:hover { background: var(--vscode-list-hoverBackground); }
+.agents-caret { width: 1em; opacity: 0.7; }
+.agents-count { font-weight: 400; font-size: 0.9em; opacity: 0.9; }
+.agents-count.run { color: var(--brand); }
+.agents-count.ok { color: var(--vscode-testing-iconPassed, #3fb950); }
+.agents-count.err { color: var(--vscode-testing-iconFailed, #f85149); }

@@ -190,6 +190,7 @@ interface UiShell {
   tasks: HTMLElement;
   body: HTMLElement;
   plan: HTMLElement;
+  agents: HTMLElement;
   footer: HTMLElement;
   reason: HTMLElement;
 }
@@ -230,6 +231,8 @@ function render(): void {
   uiShell.plan.replaceChildren(...(plan ? [plan] : []));
   uiShell.footer.replaceChildren(footer(state));
   updateComposer(state);
+  const agents = agentsPanel(state);
+  uiShell.agents.replaceChildren(...(agents ? [agents] : []));
   uiShell.reason.replaceChildren(...(!state.agent.enabled && state.agent.reason ? [agentReason(state)] : []));
   renderChips();
   stickyKey = "";
@@ -245,10 +248,11 @@ function buildShell(): UiShell {
   const tasks = h("div", { id: "tasks" });
   const body = h("div", { class: "chat-body", id: "body" });
   const plan = h("div", { id: "plan" });
+  const agents = h("div", { id: "agents" });
   const reason = h("div", { id: "reason" });
   const footerSlot = h("div", { id: "footer" });
-  const root = h("div", { class: "chat" }, topbar, tasks, body, plan, buildComposer(), footerSlot, reason);
-  return { root, topbar, tasks, body, plan, footer: footerSlot, reason };
+  const root = h("div", { class: "chat" }, topbar, tasks, body, plan, agents, buildComposer(), footerSlot, reason);
+  return { root, topbar, tasks, body, plan, agents, footer: footerSlot, reason };
 }
 
 /** text selected in the transcript, kept across a rebuild (copying a reply while it streams) */
@@ -726,6 +730,47 @@ const TOOL_LABELS: Record<string, string> = {
   spawn_agents: "ایجنت‌ها",
 };
 
+/**
+ * Sub-agents of this conversation, always visible above the composer: which are running, what each is doing,
+ * and how it ended. Hidden when there are none.
+ */
+function agentsPanel(s: UiState): HTMLElement | undefined {
+  if (!s.agents.length) return undefined;
+  const running = s.agents.filter((a) => a.status === "running" || a.status === "awaiting").length;
+  const ok = s.agents.filter((a) => a.status === "ok").length;
+  const failed = s.agents.filter((a) => a.status === "error").length;
+  const head = h(
+    "button",
+    { class: "agents-head", title: agentsCollapsed ? "باز کردن" : "جمع کردن" },
+    h("span", { class: "agents-caret" }, agentsCollapsed ? "▸" : "▾"),
+    h("span", {}, `ایجنت‌ها (${fa(s.agents.length)})`),
+    h("span", { class: "spacer" }),
+    running ? h("span", { class: "agents-count run" }, `${fa(running)} در حال کار`) : undefined,
+    ok ? h("span", { class: "agents-count ok" }, `${fa(ok)} موفق`) : undefined,
+    failed ? h("span", { class: "agents-count err" }, `${fa(failed)} خطا`) : undefined,
+  );
+  head.onclick = () => {
+    agentsCollapsed = !agentsCollapsed;
+    render();
+  };
+  const panel = h("div", { class: "agents-panel", dir: "rtl" }, head);
+  if (!agentsCollapsed) {
+    for (const a of s.agents) {
+      const icon = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "⋯";
+      const meta = a.status === "awaiting" ? "منتظر تأیید" : a.status === "running" ? a.last ?? "در حال کار" : a.status === "ok" ? "پایان یافت" : a.last || "خطا";
+      panel.append(
+        h("div", { class: `agent ${a.status}` },
+          h("span", { class: "agent-icon" }, icon),
+          h("span", { class: "agent-title", dir: "auto" }, a.title),
+          h("span", { class: "agent-meta", dir: "auto" }, [a.steps ? `${fa(a.steps)} فراخوانی` : undefined, meta].filter(Boolean).join(" · ")),
+        ),
+      );
+      if (a.approval && a.approval.kind !== "edit") panel.append(agentApproval(a.approval));
+    }
+  }
+  return panel;
+}
+
 /** the agents a spawn_agents step started, with live progress */
 function agentsView(agents: UiSubagent[]): HTMLElement {
   const box = h("div", { class: "agents" });
@@ -877,6 +922,8 @@ let composing = false;
 let pendingRender = false;
 /** the composer should take the caret after the next render (just opened, chat cleared, message sent) */
 let focusComposer = true;
+/** the agents panel starts open; the user can fold it away */
+let agentsCollapsed = false;
 
 function inputElement(): HTMLTextAreaElement {
   if (input) return input;

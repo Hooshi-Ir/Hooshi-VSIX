@@ -308,6 +308,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       context: { used, window, level: contextWarning(used, window) },
       session: this.sessionLabel(),
       compacting: this.compacting,
+      agents: this.conversation.messages
+        .flatMap((m) => m.steps ?? [])
+        .filter((st) => st.agents?.length)
+        .flatMap((st) => st.agents!),
       tasks: [...this.runs.values()]
         .filter((r) => r.conversation.id !== this.conversation.id)
         .map((r) => ({ conversationId: r.conversation.id, title: r.conversation.title, startedAt: r.startedAt, steps: r.steps, waiting: r.waiting })),
@@ -1116,14 +1120,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
             }
             if (calls > SUBAGENT_MAX_CALLS) {
               ui.status = "error";
+              ui.last = `به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید`;
+              this.schedulePush();
               return { title: spec.title, ok: false, output: `این ایجنت به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید؛ کاری که تا اینجا کرده: ${[...files].join(", ") || "بدون تغییر فایل"}.`, rounds, steps: calls, files: [...files] };
             }
           }
         } catch (e) {
           ui.status = "error";
           ui.approval = undefined;
-          this.schedulePush();
           const msg = signal.aborted ? "متوقف شد." : (e as Error).message;
+          ui.last = msg.slice(0, 160);
+          // one agent failing must not leave the others running forever
+          if (!signal.aborted) this.log.appendLine(`[agent] «${spec.title}» failed: ${msg}`);
+          this.schedulePush();
           return { title: spec.title, ok: false, output: `خطا: ${msg}`, rounds, steps: calls, files: [...files] };
         }
       }),

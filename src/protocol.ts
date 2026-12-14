@@ -133,6 +133,8 @@ export interface UiState {
   compacting: boolean;
   /** agents working in other conversations right now (this one, if busy, is the visible chat) */
   tasks: UiTask[];
+  /** sub-agents started in this conversation (spawn_agents), newest run first */
+  agents: UiSubagent[];
 }
 
 /** A conversation the agent is still working on in the background. */
