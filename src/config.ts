@@ -12,7 +12,7 @@ export const config = {
   includeActiveFile: () => cfg().get<boolean>("includeActiveFile") ?? true,
   systemPrompt: () => cfg().get<string>("systemPrompt") || "",
   showReasoning: () => cfg().get<boolean>("showReasoning") ?? true,
-  autoCompact: () => cfg().get<boolean>("autoCompact") ?? false,
+  autoCompact: () => cfg().get<boolean>("autoCompact") ?? true,
   agent: {
     enabled: () => cfg().get<boolean>("agent.enabled") ?? true,
     allowedCommands: () => (cfg().get<string[]>("agent.allowedCommands") ?? []).filter((c) => typeof c === "string" && c.trim()),

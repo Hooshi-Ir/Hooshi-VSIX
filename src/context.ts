@@ -4,7 +4,10 @@ export const CHARS_PER_TOKEN = 3.5;
 /** used when the catalog does not report a context window */
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 export const WARN_RATIO = 0.8;
-export const AUTO_COMPACT_RATIO = 0.85;
+/** auto-compact runs a little before the window is full, so the summarising request itself still fits */
+export const AUTO_COMPACT_RATIO = 0.8;
+/** share of the window the conversation may use; the rest is headroom for the model's reply */
+export const BUDGET_RATIO = 0.9;
 export const TOOL_RESULT_LIMIT = 20_000;
 
 export function estimateTokens(text: string | null | undefined): number {
@@ -58,6 +61,15 @@ export function compactionSplit(items: CompactionItem[], keep = 4, slack = 4): n
   // no user message nearby: an assistant boundary is still valid (summary goes in as a user message)
   while (start < items.length && items[start].skip) start++;
   return start >= items.length ? 0 : start;
+}
+
+/**
+ * Tokens the conversation may take: the window minus the room the reply needs. The reply is capped at
+ * `maxOutput` but models also reserve a slice of the window for it, so never let the prompt fill past BUDGET_RATIO.
+ */
+export function contextBudget(window: number, maxOutput: number): number {
+  const reserve = Math.max(1024, Math.min(maxOutput, Math.floor(window / 4)));
+  return Math.max(1024, Math.floor(window * BUDGET_RATIO) - reserve);
 }
 
 /** Drop the oldest entries until the estimate fits `budget`; never drops the last `minKeep`. Returns the start index. */

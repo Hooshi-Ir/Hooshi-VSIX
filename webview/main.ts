@@ -1279,7 +1279,7 @@ function footer(s: UiState): HTMLElement {
   const pct = Math.min(100, Math.round((s.context.used / Math.max(1, s.context.window)) * 100));
   const meter = h(
     "span",
-    { class: `meter ${s.context.level}`, title: `زمینهٔ ارسالی ≈ ${fa(s.context.used)} از ${fa(s.context.window)} توکن${s.context.level !== "ok" ? " — برای ادامهٔ بهتر، گفتگو را فشرده کنید (/compact)" : ""}` },
+    { class: `meter ${s.context.level}`, title: `زمینهٔ ارسالی ≈ ${fa(s.context.used)} از ${fa(s.context.window)} توکنِ قابل‌استفاده (پنجره منهای جای پاسخ مدل)${s.context.level !== "ok" ? " — گفتگو دارد پر می‌شود؛ خودکار فشرده می‌شود یا /compact را بزنید" : ""}` },
     h("span", { class: "meter-bar" }, h("span", { class: "meter-fill", style: `width:${pct}%` })),
     ` ${fa(pct)}٪`,
   );

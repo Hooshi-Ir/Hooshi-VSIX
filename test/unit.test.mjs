@@ -500,3 +500,18 @@ test("spawn_agents: runs every agent, reports each one back, and refuses a runaw
   const nested = await runTool({ ...host, spawnAgents: undefined }, "spawn_agents", { agents: [{ title: "a", task: "t" }] });
   assert.ok(!nested.ok && /not available/.test(nested.output));
 });
+
+test("context budget: the reply always has room, and compaction starts before the window is full", () => {
+  const { contextBudget, AUTO_COMPACT_RATIO, BUDGET_RATIO, fitToBudget } = require("../out-test/context.js");
+  // a 1M window with the default 8K reply: prompt may use ~90%, and the reply keeps its slice
+  const big = contextBudget(1_000_000, 8192);
+  assert.ok(big > 880_000 && big < 900_000, String(big));
+  // a small window must not reserve more than a quarter of it for the reply
+  const small = contextBudget(32_000, 64_000);
+  assert.ok(small > 0 && small <= 32_000 * 0.75, String(small));
+  // auto-compact fires before the budget is exhausted, so the summarising request still fits
+  assert.ok(AUTO_COMPACT_RATIO < BUDGET_RATIO);
+  // the oldest turns go first, the newest are always kept
+  assert.equal(fitToBudget([100, 100, 100, 100], 250, 1), 2);
+  assert.equal(fitToBudget([10, 10, 10], 1000, 1), 0);
+});

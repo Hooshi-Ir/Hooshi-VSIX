@@ -2,7 +2,7 @@
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
   "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT و Gemini داخل VS Code؛ با اشتراک هوشی یا کلید API.",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
@@ -471,8 +471,8 @@
         },
         "hooshi.autoCompact": {
           "type": "boolean",
-          "default": false,
-          "description": "وقتی زمینهٔ گفتگو از ۸۵٪ پنجرهٔ مدل بیشتر شد، تاریخچه پیش از ارسال خودکار خلاصه شود.",
+          "default": true,
+          "description": "پیش از هر درخواست، اگر زمینهٔ گفتگو از ۸۰٪ پنجرهٔ مدل بیشتر شده باشد، تاریخچهٔ قدیمی خودکار خلاصه می‌شود تا هیچ پیامی بی‌صدا از دست نرود. خاموشش نکنید مگر بخواهید خودتان /compact را بزنید.",
           "order": 24
         },
         "hooshi.showEditorTitleButton": {

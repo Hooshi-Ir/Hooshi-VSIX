@@ -16,6 +16,7 @@ import {
   EFFORTS,
   estimateMessages,
   estimateTokens,
+  contextBudget,
   fitToBudget,
   parseEffort,
   reasoningEffortParam,
@@ -267,7 +268,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     this.signedIn = await this.auth.isSignedIn();
     const info = this.models.currentInfo();
     const agent = this.agentStatus();
-    const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
+    const window = this.usableContext();
     const used = this.estimateContext(agent.enabled);
     return {
       signedIn: this.signedIn,
@@ -803,11 +804,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   }
 
   /** System prompt + history trimmed to the model's context window; consecutive user messages merged. */
-  private buildMessages(agent: boolean, conv: Conversation = this.conversation): ChatMessage[] {
+  private buildMessages(agent: boolean, conv: Conversation = this.conversation, dropped?: { count: number }): ChatMessage[] {
     const groups = this.buildHistory(!agent, conv);
-    const window = this.models.currentInfo()?.contextWindow || DEFAULT_CONTEXT_WINDOW;
-    const budget = Math.floor(window * 0.95) - Math.min(config.maxTokens(), Math.floor(window / 4));
+    const info = this.models.currentInfo();
+    const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
+    const maxOut = Math.min(config.maxTokens(), info?.maxOutput || config.maxTokens());
+    const budget = contextBudget(window, maxOut);
     let start = fitToBudget(groups.map((g) => estimateMessages(g)), budget, 1);
+    if (dropped) dropped.count = start;
     // the first message after the system prompt should be a user message
     while (start < groups.length - 1 && groups[start][0].role !== "user") start++;
     const out: ChatMessage[] = [{ role: "system", content: this.systemFor(agent) }];
@@ -825,9 +829,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   }
 
   private estimateContext(agent: boolean, conv: Conversation = this.conversation): number {
-    let n = estimateMessages(this.buildMessages(agent, conv));
+    let n = estimateMessages(this.buildHistory(!agent, conv).flat());
     if (agent) n += estimateTokens(JSON.stringify(toolDefinitions(this.writeAllowed())));
     return n;
+  }
+
+  /** What the meter compares against: the room the next request really has, not the raw window. */
+  private usableContext(): number {
+    const info = this.models.currentInfo();
+    const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
+    const maxOut = Math.min(config.maxTokens(), info?.maxOutput || config.maxTokens());
+    return contextBudget(window, maxOut);
   }
 
   private redact(text: string, token?: string): string {
@@ -863,7 +875,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     try {
       if (config.autoCompact()) {
         const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
-        if (this.estimateContext(agent, conv) > window * AUTO_COMPACT_RATIO) await this.compact(undefined, signal, conv).catch((e) => this.log.appendLine(`[compact] auto-compact failed: ${(e as Error).message}`));
+        if (this.estimateContext(agent, conv) > window * AUTO_COMPACT_RATIO) {
+          await this.compact(undefined, signal, conv).catch((e) => {
+            this.log.appendLine(`[compact] auto-compact failed: ${(e as Error).message}`);
+            // never lose the beginning of the chat quietly: say it out loud when summarising did not work
+            void vscode.window.showWarningMessage(`فشرده‌سازی خودکار گفتگو انجام نشد (${(e as Error).message})؛ گفتگو طولانی است، پس بخش قدیمی‌ترش فرستاده نمی‌شود. دستی «فشرده‌سازی» را بزنید یا گفتگوی تازه‌ای شروع کنید.`);
+          });
+        }
       }
       for (;;) {
         const r: StoredMessage = { role: "assistant", content: "", pending: true };
@@ -873,9 +891,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         const index = conv.messages.length - 1;
         await this.pushState();
 
+        const dropped = { count: 0 };
+        const outgoing = this.buildMessages(agent, conv, dropped);
+        if (dropped.count && rounds === 0) {
+          this.log.appendLine(`[context] ${dropped.count} older turn(s) did not fit the window and were not sent; auto-compact is ${config.autoCompact() ? "on" : "off"}`);
+          void vscode.window.setStatusBarMessage(`$(warning) ${fa(dropped.count)} پیام قدیمی‌تر برای جا شدن در پنجرهٔ زمینه فرستاده نشد — «فشرده‌سازی» را بزنید تا خلاصه شوند.`, 8000);
+        }
         const result = await this.auth.client.chatStream(
           cred.mode,
-          { model, messages: this.buildMessages(agent, conv), signal, tools: agent ? toolDefinitions(this.writeAllowed()) : undefined, reasoningEffort: effort },
+          { model, messages: outgoing, signal, tools: agent ? toolDefinitions(this.writeAllowed()) : undefined, reasoningEffort: effort },
           (d) => {
             if (d.content) r.content += d.content;
             if (d.reasoning) r.reasoning = (r.reasoning ?? "") + d.reasoning;

@@ -91,7 +91,7 @@ VS Code به افزونه‌ها اجازه نمی‌دهد مستقیماً د�
 | `hooshi.agent.enabled` | `true` | حالت عامل (ابزارهای پروژه) |
 | `hooshi.agent.allowedCommands` | `[]` | پیشوند فرمان‌های مجاز بدون پرسش، مثل `["npm test", "git status"]` |
 | `hooshi.showReasoning` | `true` | نمایش «روند فکر کردن» مدل |
-| `hooshi.autoCompact` | `false` | خلاصه‌سازی خودکار تاریخچه بالای ۸۵٪ پنجرهٔ زمینه |
+| `hooshi.autoCompact` | `true` | خلاصه‌سازی خودکار تاریخچه وقتی زمینه از ۸۰٪ پنجرهٔ قابل‌استفاده بگذرد |
 | `hooshi.showEditorTitleButton` | `true` | دکمهٔ «باز کردن در تب» در نوار عنوان ویرایشگر |
 | `hooshi.inlineCompletions.enabled` | `false` | تکمیل خودکار (از سقف پلن یا کیف پول API) |
 | `hooshi.inlineCompletions.model` | `anthropic/claude-haiku-5-5` | مدل سریع برای تکمیل خودکار |
@@ -120,7 +120,7 @@ Subscription sessions are personal and bound to the device that signed in: 1-hou
 
 - **Coding agent**: the model can list, read and search workspace files, read VS Code diagnostics, edit/create files (shown as a diff you accept or reject, with an optional per-chat auto-accept) and run shell commands (always confirmed, unless the command prefix is in `hooshi.agent.allowedCommands`). Each tool call appears as a collapsible step. Models without the `tools` capability fall back to attach-context chat.
 - **Effort** selector (Auto/Low/Medium/High/Extra-high) for reasoning models, sent as `reasoning_effort`; `hooshi.showReasoning` hides thinking text.
-- **Context meter** (warns above 80%), **Compact** button and `/compact [focus]` (summarises older turns, keeps the last 4 messages); optional `hooshi.autoCompact` at 85%.
+- **Context meter** (warns above 80%), **Compact** button and `/compact [focus]` (summarises older turns, keeps the last 4 messages); `hooshi.autoCompact` is on by default, at 80% of the usable context.
 - **Slash commands**: `/compact`, `/clear`, `/model`, `/effort <level>`, `/usage`.
 - **Usage view**: plan window percentages and reset times (account) or wallet balance and daily Toman cost (API key), per-model table.
 - **Chat in an editor tab** (`Hooshi: باز کردن در تب ویرایشگر`, `Ctrl+Alt+Shift+H`), sharing one conversation with the sidebar and restored after reload. To put Hooshi in the **secondary side bar**, drag its Activity Bar icon there (VS Code does not let extensions contribute to it directly).
@@ -133,7 +133,7 @@ Subscription sessions are personal and bound to the device that signed in: 1-hou
 | `hooshi.agent.enabled` | `true` | agent tools on/off |
 | `hooshi.agent.allowedCommands` | `[]` | command prefixes run without asking |
 | `hooshi.showReasoning` | `true` | show reasoning text |
-| `hooshi.autoCompact` | `false` | auto-compact at 85% of the context window |
+| `hooshi.autoCompact` | `true` | auto-compact at 80% of the usable context |
 | `hooshi.showEditorTitleButton` | `true` | "open in editor tab" button in the editor title bar |
 
 **Since 0.1**
