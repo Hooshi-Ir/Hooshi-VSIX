@@ -38,6 +38,21 @@ export interface UiToolStep {
   preview?: string;
   /** set while waiting for the user */
   approval?: { kind: "edit" | "command" | "secret"; detail: string };
+  /** agents this step started (spawn_agents): their progress while they work */
+  agents?: UiSubagent[];
+}
+
+/** One agent started by spawn_agents. */
+export interface UiSubagent {
+  id: string;
+  title: string;
+  status: "running" | "ok" | "error" | "awaiting";
+  /** tool calls it has made so far */
+  steps: number;
+  /** what it is doing right now (a file, a command, a search…) */
+  last?: string;
+  /** set while it waits for the user (id = the step the decision is sent to) */
+  approval?: { kind: "edit" | "command" | "secret"; detail: string; id: string };
 }
 
 export type Effort = "auto" | "low" | "medium" | "high" | "xhigh";

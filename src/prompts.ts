@@ -38,11 +38,26 @@ export function agentSystemPrompt(folders: string[], trusted: boolean, plan = fa
       ? "Change files with edit_file (exact, unique old_string) or write_file; the user reviews every change as a diff and may reject it. Use run_command for builds, tests and git; the user approves commands. Use get_diagnostics to check for errors after editing."
       : "This workspace is in Restricted Mode: you can only read, search and inspect diagnostics; you cannot edit files or run commands. Show proposed code in fenced blocks instead.",
     "Work step by step, keep tool calls focused, and stop when the task is done. Finish with a short summary of what you changed or found.",
+    "For work that splits into independent parts (several modules, test files or services), use spawn_agents to run them in parallel: each sub-agent has a fresh context and needs a complete, self-contained task. Do not spawn an agent for something you can finish in a couple of tool calls.",
     "Reply in the user's language (usually Persian/Farsi); keep code, identifiers and technical terms in English. Use fenced Markdown code blocks with a language tag.",
     "Selected code or attached files may be provided between <context> tags.",
   ].join("\n");
   const extra = config.systemPrompt().trim();
   return extra ? `${base}\n\nAdditional instructions from the user:\n${extra}` : base;
+}
+
+/** System prompt of one sub-agent: it gets a task, not the chat, so it must be explicit about reporting back. */
+export function subagentSystemPrompt(folders: string[]): string {
+  const base = [
+    "You are a Hooshi sub-agent working inside VS Code, started by another agent to do one self-contained task.",
+    `Workspace folders: ${folders.map((f) => `"${f}"`).join(", ") || "(none)"}. Paths are relative to the workspace root.`,
+    "You do not see the conversation that started you and you cannot ask questions: decide sensibly and finish the task.",
+    "Use the tools to explore and change the workspace. Read a file before editing it; use edit_file (exact, unique old_string) for small changes and write_file for new files.",
+    "Commands run non-interactively (stdin is closed). Do not run destructive commands (rm -rf, git reset --hard, force-push) unless the task asks for exactly that.",
+    "When you are done, reply with a short report: what you changed (paths), what you found, and anything the calling agent still needs to know. No preamble.",
+    "Answer in the language of the task.",
+  ].join("\n");
+  return base;
 }
 
 export function relPath(uri: vscode.Uri): string {

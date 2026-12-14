@@ -17,8 +17,29 @@ const COMMAND_OUTPUT_CAP = 60_000;
 const COMMAND_DEFAULT_TIMEOUT = 120_000;
 const COMMAND_MAX_TIMEOUT = 600_000;
 
-export type ToolName = "list_files" | "read_file" | "search" | "edit_file" | "write_file" | "run_command" | "get_diagnostics";
-export const WRITE_TOOLS: ToolName[] = ["edit_file", "write_file", "run_command"];
+export type ToolName = "list_files" | "read_file" | "search" | "edit_file" | "write_file" | "run_command" | "get_diagnostics" | "spawn_agents";
+export const WRITE_TOOLS: ToolName[] = ["edit_file", "write_file", "run_command", "spawn_agents"];
+
+/** does this tool change the workspace? */
+export const isWriteTool = (name: string): boolean => name === "edit_file" || name === "write_file";
+
+/** One agent the model asked for: an independent task with its own context and its own model call loop. */
+export interface AgentSpec {
+  title: string;
+  task: string;
+}
+
+export interface AgentResult {
+  title: string;
+  ok: boolean;
+  /** what the agent reported back (its final answer, or the error) */
+  output: string;
+  /** how many model rounds and tool calls it used */
+  rounds: number;
+  steps: number;
+  /** files it edited */
+  files: string[];
+}
 
 export interface ApprovalRequest {
   kind: "command" | "secret";
@@ -45,6 +66,8 @@ export interface ToolHost {
   approve(req: ApprovalRequest): Promise<boolean>;
   /** show a diff and wait for Accept/Reject (or auto-accept) */
   reviewEdit(r: EditReview): Promise<boolean>;
+  /** run sub-agents in parallel, each with its own context; resolves when every one has finished */
+  spawnAgents?(agents: AgentSpec[], signal: AbortSignal): Promise<AgentResult[]>;
 }
 
 export interface ToolOutcome {
@@ -95,6 +118,21 @@ export function toolDefinitions(trusted: boolean): ToolDefinition[] {
     fn("get_diagnostics", "Get compiler/linter problems (errors and warnings) reported by VS Code, for one file or the whole workspace.", {
       path: { type: "string", description: "Optional file path; omit for all files." },
     }),
+    fn("spawn_agents", "Start several independent agents at once. Each one is a separate model conversation with its own fresh context, the same tools and the same workspace: it explores, edits and reports back on its own, without seeing this chat. Use it for work that splits into independent parts (one agent per module, per test file, per service). Give each agent a complete, self-contained task: it cannot ask questions. Returns each agent's final report.", {
+      agents: {
+        type: "array",
+        description: "The agents to start (1–8). They run in parallel.",
+        items: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Short name shown in the chat (a few words, e.g. \"auth tests\")." },
+            task: { type: "string", description: "The complete task for this agent: what to do, where, and what to report back. Assume it knows nothing about this conversation." },
+          },
+          required: ["title", "task"],
+          additionalProperties: false,
+        },
+      },
+    }, ["agents"]),
   ];
   return trusted ? all : all.filter((t) => !WRITE_TOOLS.includes(t.function.name as ToolName));
 }
@@ -420,6 +458,8 @@ export async function runTool(host: ToolHost, name: string, args: Record<string,
       case "get_diagnostics":
         output = await diagnostics(host, args);
         break;
+      case "spawn_agents":
+        return await spawnAgents(host, args);
       default:
         throw new ToolError(`Unknown tool: ${name}`);
     }
@@ -428,6 +468,29 @@ export async function runTool(host: ToolHost, name: string, args: Record<string,
     const msg = e instanceof ToolError || e instanceof PathError ? e.message : `Tool failed: ${(e as Error).message}`;
     return { ok: false, output: `Error: ${msg}` };
   }
+}
+
+/** Run the agents the model asked for and hand their reports back as one text result. */
+async function spawnAgents(host: ToolHost, args: Record<string, unknown>): Promise<ToolOutcome> {
+  if (!host.spawnAgents) throw new ToolError("Sub-agents are not available here.");
+  const raw = Array.isArray(args.agents) ? args.agents : [];
+  const specs: AgentSpec[] = raw
+    .map((a) => {
+      const o = (a ?? {}) as Record<string, unknown>;
+      return { title: String(o.title ?? "").trim().slice(0, 60), task: String(o.task ?? "").trim() };
+    })
+    .filter((a) => a.task);
+  if (!specs.length) throw new ToolError("No agent has a task. Give each agent a `task`.");
+  if (specs.length > 8) throw new ToolError(`Too many agents (${specs.length}); start at most 8.`);
+  const results = await host.spawnAgents(specs, host.signal);
+  const ok = results.every((r) => r.ok);
+  const body = results
+    .map((r) => {
+      const head = `### ${r.title} — ${r.ok ? "done" : "failed"} (${r.rounds} rounds, ${r.steps} tool calls${r.files.length ? `, changed: ${r.files.join(", ")}` : ""})`;
+      return `${head}\n${r.output.trim() || "(no report)"}`;
+    })
+    .join("\n\n");
+  return { ok, output: `Reports from ${results.length} agent(s):\n\n${body}` };
 }
 
 /** Short human summary of a call's arguments for the chat step header. */
@@ -449,6 +512,11 @@ export function summarizeArgs(name: string, args: Record<string, unknown>): stri
       return s(args.command).slice(0, 120);
     case "get_diagnostics":
       return s(args.path) || "workspace";
+    case "spawn_agents": {
+      const list = Array.isArray(args.agents) ? args.agents : [];
+      const titles = list.map((a) => String((a as Record<string, unknown>)?.title ?? "").trim()).filter(Boolean);
+      return titles.length ? `${titles.length}: ${titles.join("، ")}` : `${list.length} agent(s)`;
+    }
     default:
       return "";
   }

@@ -374,8 +374,8 @@ test("tools: list/read/search/edit errors/run_command against a temp workspace",
     assert.ok(!denied.ok && /declined/.test(denied.output));
     const untrusted = await runTool({ ...host, trusted: false }, "write_file", { path: "b.ts", content: "x" });
     assert.ok(!untrusted.ok && /not trusted/.test(untrusted.output));
-    assert.ok(!toolDefinitions(false).some((t) => ["edit_file", "write_file", "run_command"].includes(t.function.name)));
-    assert.equal(toolDefinitions(true).length, 7);
+    assert.ok(!toolDefinitions(false).some((t) => ["edit_file", "write_file", "run_command", "spawn_agents"].includes(t.function.name)));
+    assert.deepEqual(toolDefinitions(true).map((t) => t.function.name).sort(), ["edit_file", "get_diagnostics", "list_files", "read_file", "run_command", "search", "spawn_agents", "write_file"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -468,4 +468,35 @@ test("images: a stored message whose context was truncated mid-image still gets 
   assert.ok(out);
   assert.deepEqual(out.images, ["/g/pasted/mx2-image.png"]);
   assert.equal(out.apiContent, "این اسکرین‌شات رو ببین");
+});
+
+test("spawn_agents: runs every agent, reports each one back, and refuses a runaway list", async () => {
+  const { runTool } = require("../out-test/tools.js");
+  const started = [];
+  const host = {
+    roots: [{ name: "ws", fsPath: "/tmp" }], trusted: true, signal: new AbortController().signal, allowedCommands: [],
+    approve: async () => true,
+    reviewEdit: async () => true,
+    spawnAgents: async (agents) => {
+      started.push(...agents.map((a) => a.title));
+      return agents.map((a) => ({ title: a.title, ok: a.title !== "broken", output: a.title === "broken" ? "خطا: تست" : `نتیجهٔ ${a.title}`, rounds: 2, steps: 3, files: a.title === "broken" ? [] : ["src/x.ts"] }));
+    },
+  };
+  const out = await runTool(host, "spawn_agents", {
+    agents: [{ title: "auth", task: "کار اول" }, { title: "tests", task: "کار دوم" }, { title: "broken", task: "کار سوم" }],
+  });
+  assert.deepEqual(started, ["auth", "tests", "broken"]);
+  assert.equal(out.ok, false, "one failed agent makes the whole call a failure the model must look at");
+  assert.ok(out.output.includes("### auth — done") && out.output.includes("نتیجهٔ auth"));
+  assert.ok(out.output.includes("### broken — failed") && out.output.includes("خطا: تست"));
+  assert.ok(out.output.includes("changed: src/x.ts"));
+
+  // an agent without a task is not started, and the list is capped
+  assert.ok(!(await runTool(host, "spawn_agents", { agents: [{ title: "x", task: "  " }] })).ok);
+  const many = Array.from({ length: 9 }, (_, i) => ({ title: `a${i}`, task: "t" }));
+  const tooMany = await runTool(host, "spawn_agents", { agents: many });
+  assert.ok(!tooMany.ok && /at most 8/.test(tooMany.output));
+  // no host support (e.g. inside a sub-agent): told plainly instead of crashing
+  const nested = await runTool({ ...host, spawnAgents: undefined }, "spawn_agents", { agents: [{ title: "a", task: "t" }] });
+  assert.ok(!nested.ok && /not available/.test(nested.output));
 });

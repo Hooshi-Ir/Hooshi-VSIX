@@ -24,10 +24,10 @@ import { DiffManager } from "./diff";
 import { imageDataUrl, splitLegacyImages } from "./images";
 import { ModelStore, PROVIDER_NAMES, showHooshiError } from "./models";
 import { WorkspaceRoot } from "./pathGuard";
-import { agentSystemPrompt, codeBlockFor, fence, relPath, systemPrompt } from "./prompts";
-import { FromWebview, PERMISSION_MODES, PermissionMode, ToWebview, UiMessage, UiState, UiToolStep } from "./protocol";
+import { agentSystemPrompt, codeBlockFor, fence, relPath, subagentSystemPrompt, systemPrompt } from "./prompts";
+import { FromWebview, PERMISSION_MODES, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep } from "./protocol";
 import { parseArgs } from "./toolCalls";
-import { ApprovalRequest, EditReview, runTool, summarizeArgs, ToolHost, toolDefinitions } from "./tools";
+import { AgentResult, AgentSpec, ApprovalRequest, EditReview, isWriteTool, runTool, summarizeArgs, ToolHost, toolDefinitions } from "./tools";
 
 const STORE_KEY = "hooshi.conversations";
 const CURRENT_KEY = "hooshi.currentConversation";
@@ -43,6 +43,19 @@ const LOOP_LIMIT = 6;
 const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
 /** an unnamed attachment up to this size is sniffed for image bytes too (a pasted screenshot has no proper name) */
 const MAX_SNIFF_BYTES = 2_000_000;
+/** a sub-agent stops after this many tool calls (it is a helper, not a runaway) */
+const SUBAGENT_MAX_CALLS = 60;
+
+/** tool names in the agents list (the chat has its own labels) */
+const TOOL_NAMES_FA: Record<string, string> = {
+  list_files: "فهرست فایل‌ها",
+  read_file: "خواندن",
+  search: "جستجو",
+  edit_file: "ویرایش",
+  write_file: "نوشتن",
+  run_command: "اجرای فرمان",
+  get_diagnostics: "خطاها",
+};
 export const PANEL_VIEW_TYPE = "hooshi.chatPanel";
 
 interface StoredMessage extends UiMessage {
@@ -1041,6 +1054,111 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         this.approvals.get(step.id)?.settle(accepted ? "accept" : "reject");
         return accepted;
       },
+      spawnAgents: (agents, signal) => this.spawnAgents(step, agents, signal),
+    };
+  }
+
+  /**
+   * Run sub-agents in parallel. Each is its own model conversation with a fresh context: it does not see this
+   * chat, only the task it was given, and it reports back a final answer. Tools, approvals and permission mode
+   * are shared, so several agents editing the workspace still go through the same diff review.
+   */
+  private async spawnAgents(step: UiToolStep, agents: AgentSpec[], signal: AbortSignal): Promise<AgentResult[]> {
+    step.agents = agents.map((a, i) => ({ id: `${step.id}-${i}`, title: a.title || `ایجنت ${fa(i + 1)}`, status: "running", steps: 0 }));
+    this.schedulePush();
+    const model = this.models.current;
+    const effort = reasoningEffortParam(this.effort, this.models.currentInfo()?.capabilities);
+    const tools = toolDefinitions(this.writeAllowed());
+    const cred = await this.auth.credential();
+    if (!cred) return agents.map((a) => ({ title: a.title, ok: false, output: "خطا: به حساب هوشی متصل نیستید.", rounds: 0, steps: 0, files: [] }));
+
+    return Promise.all(
+      agents.map(async (spec, i): Promise<AgentResult> => {
+        const ui = step.agents![i];
+        const files = new Set<string>();
+        const messages: ChatMessage[] = [
+          { role: "system", content: subagentSystemPrompt(this.roots().map((r) => r.name)) },
+          { role: "user", content: spec.task },
+        ];
+        let rounds = 0;
+        let calls = 0;
+        try {
+          for (;;) {
+            if (signal.aborted) throw new Error("stopped");
+            const result = await this.auth.client.chatStream(cred.mode, { model, messages, signal, tools, reasoningEffort: effort }, () => undefined);
+            this.addCost(result.meta);
+            rounds++;
+            if (!result.toolCalls.length) {
+              ui.status = "ok";
+              this.schedulePush();
+              return { title: spec.title, ok: true, output: result.content, rounds, steps: calls, files: [...files] };
+            }
+            messages.push({ role: "assistant", content: result.content || null, tool_calls: result.toolCalls });
+            for (const call of result.toolCalls) {
+              if (signal.aborted) throw new Error("stopped");
+              const { args, error } = parseArgs(call.function.arguments);
+              let output: string;
+              if (error) {
+                output = `Error: ${error}. Send valid JSON arguments.`;
+              } else {
+                const sub: UiToolStep = { id: `${ui.id}-${call.id}`, name: call.function.name, summary: summarizeArgs(call.function.name, args), status: "running" };
+                // a sub-agent has no chat of its own: its approvals surface on the spawn step
+                const host = this.subAgentHost(step, sub, signal, ui.id);
+                const outcome = await runTool(host, call.function.name, args);
+                output = this.redact(outcome.output, cred.token);
+                if (isWriteTool(call.function.name) && typeof args.path === "string") files.add(args.path);
+              }
+              calls++;
+              ui.steps = calls;
+              ui.last = `${TOOL_NAMES_FA[call.function.name] ?? call.function.name} ${summarizeArgs(call.function.name, args).slice(0, 40)}`;
+              this.schedulePush();
+              messages.push({ role: "tool", tool_call_id: call.id, content: output });
+            }
+            if (calls > SUBAGENT_MAX_CALLS) {
+              ui.status = "error";
+              return { title: spec.title, ok: false, output: `این ایجنت به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید؛ کاری که تا اینجا کرده: ${[...files].join(", ") || "بدون تغییر فایل"}.`, rounds, steps: calls, files: [...files] };
+            }
+          }
+        } catch (e) {
+          ui.status = "error";
+          ui.approval = undefined;
+          this.schedulePush();
+          const msg = signal.aborted ? "متوقف شد." : (e as Error).message;
+          return { title: spec.title, ok: false, output: `خطا: ${msg}`, rounds, steps: calls, files: [...files] };
+        }
+      }),
+    );
+  }
+
+  /** Tools for one sub-agent step: same workspace and approvals, but progress is reported on the spawn step. */
+  private subAgentHost(step: UiToolStep, sub: UiToolStep, signal: AbortSignal, agentId: string): ToolHost {
+    const base = this.toolHost(sub, signal);
+    const ui = () => step.agents?.find((a) => a.id === agentId);
+    const patch = (p: Partial<UiSubagent>) => Object.assign(ui() ?? {}, p);
+    return {
+      ...base,
+      approve: async (req) => {
+        patch({ status: "awaiting", approval: { kind: req.kind, detail: req.detail, id: sub.id } });
+        this.schedulePush();
+        try {
+          return await base.approve(req);
+        } finally {
+          patch({ status: "running", approval: undefined });
+          this.schedulePush();
+        }
+      },
+      reviewEdit: async (r) => {
+        patch({ status: "awaiting", approval: { kind: "edit", detail: r.display, id: sub.id } });
+        this.schedulePush();
+        try {
+          return await base.reviewEdit(r);
+        } finally {
+          patch({ status: "running", approval: undefined });
+          this.schedulePush();
+        }
+      },
+      // agents inside agents are not a thing: one level deep
+      spawnAgents: undefined,
     };
   }
 

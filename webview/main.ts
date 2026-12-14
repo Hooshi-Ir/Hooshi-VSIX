@@ -26,7 +26,7 @@ import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { Marked } from "marked";
 import { PERMISSION_MODES, SLASH_COMMANDS } from "../src/protocol";
-import type { Effort, FromWebview, PermissionMode, ToWebview, UiMessage, UiState, UiToolStep, UiUsage } from "../src/protocol";
+import type { Effort, FromWebview, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep, UiUsage } from "../src/protocol";
 
 declare function acquireVsCodeApi(): { postMessage(m: FromWebview): void; getState(): { draft?: string } | undefined; setState(s: { draft?: string }): void };
 
@@ -694,7 +694,31 @@ const TOOL_LABELS: Record<string, string> = {
   write_file: "نوشتن فایل",
   run_command: "اجرای فرمان",
   get_diagnostics: "خطاها",
+  spawn_agents: "ایجنت‌ها",
 };
+
+/** the agents a spawn_agents step started, with live progress */
+function agentsView(agents: UiSubagent[]): HTMLElement {
+  const box = h("div", { class: "agents" });
+  for (const a of agents) {
+    const icon = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "⋯";
+    const meta = [a.steps ? `${fa(a.steps)} فراخوانی` : undefined, a.status === "awaiting" ? "منتظر تأیید" : a.last].filter(Boolean).join(" · ");
+    box.append(h("div", { class: `agent ${a.status}` }, h("span", { class: "agent-icon" }, icon), h("span", { class: "agent-title", dir: "auto" }, a.title), meta ? h("span", { class: "agent-meta", dir: "auto" }, meta) : undefined));
+    // a command/secret approval must be answerable right here, or the agent waits forever
+    if (a.approval && a.approval.kind !== "edit") box.append(agentApproval(a.approval));
+  }
+  return box;
+}
+
+function agentApproval(a: NonNullable<UiSubagent["approval"]>): HTMLElement {
+  const label = a.kind === "command" ? "این ایجنت می‌خواهد این فرمان را در ریشهٔ پروژه اجرا کند:" : "این ایجنت می‌خواهد به یک فایل احتمالاً محرمانه دسترسی پیدا کند:";
+  const btn = (text: string, decision: "accept" | "reject", cls: string) => {
+    const b = h("button", { class: cls }, text);
+    b.onclick = () => send({ type: "approve", id: a.id, decision });
+    return b;
+  };
+  return h("div", { class: "approval agent-approval", dir: "rtl" }, h("div", {}, label), h("pre", { class: "approval-detail", dir: "ltr" }, a.detail), h("div", { class: "approval-actions" }, btn(a.kind === "command" ? "اجرا" : "اجازه", "accept", "primary small"), btn("رد", "reject", "secondary small")));
+}
 
 function stepsView(steps: UiToolStep[]): HTMLElement {
   const box = h("div", { class: "steps" });
@@ -703,6 +727,7 @@ function stepsView(steps: UiToolStep[]): HTMLElement {
     const det = h("details", { class: `step ${st.status}`, open: openSteps.has(st.id) || st.status === "awaiting" ? true : undefined });
     det.addEventListener("toggle", () => ((det as HTMLDetailsElement).open ? openSteps.add(st.id) : openSteps.delete(st.id)));
     det.append(h("summary", {}, h("span", { class: "step-icon" }, icon), h("span", { class: "step-name" }, TOOL_LABELS[st.name] ?? st.name), h("span", { class: "step-arg", dir: "ltr" }, st.summary)));
+    if (st.agents?.length) det.append(agentsView(st.agents));
     if (st.approval) det.append(approvalView(st));
     if (st.preview) det.append(h("pre", { class: "step-out", dir: "ltr" }, st.preview));
     box.append(det);

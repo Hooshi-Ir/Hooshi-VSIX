@@ -343,3 +343,14 @@ button:disabled { opacity: 0.4; cursor: default; }
 .task.waiting .task-meta { color: var(--vscode-editorWarning-foreground, #d7a12c); }
 .task-wait { flex: none; font-size: 0.9em; }
 .msg.user .meta.queued { opacity: 0.7; font-size: 0.85em; margin-top: 2px; }
+
+/* sub-agents started by spawn_agents */
+.agents { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
+.agent { display: flex; align-items: center; gap: 6px; font-size: 0.9em; padding: 2px 4px; border-radius: 4px; }
+.agent-icon { width: 1em; text-align: center; flex: none; }
+.agent.ok .agent-icon { color: var(--vscode-testing-iconPassed, #3fb950); }
+.agent.error .agent-icon { color: var(--vscode-testing-iconFailed, #f85149); }
+.agent.awaiting .agent-icon, .agent.awaiting .agent-meta { color: var(--vscode-editorWarning-foreground, #d7a12c); }
+.agent-title { font-weight: 600; }
+.agent-meta { color: var(--vscode-descriptionForeground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-approval { margin: 2px 0 6px 12px; }
