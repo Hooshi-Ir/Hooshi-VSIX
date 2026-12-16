@@ -48,8 +48,8 @@ const MAX_SNIFF_BYTES = 2_000_000;
 const SUBAGENT_MAX_CALLS = 60;
 /** the API rejects a longer message list (config('hooshi.ide.max_messages') = 600); leave headroom */
 const MAX_REQUEST_MESSAGES = 500;
-/** in-flight sub-agent requests; the API allows 3 per account and refuses more with 429 */
-const SUBAGENT_CONCURRENCY = 3;
+/** in-flight sub-agent requests: the whole batch of 8 runs at once (the server allows far more per account) */
+const SUBAGENT_CONCURRENCY = 8;
 
 /** tool names in the agents list (the chat has its own labels) */
 const TOOL_NAMES_FA: Record<string, string> = {
@@ -1117,8 +1117,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const cred = await this.auth.credential();
     if (!cred) return agents.map((a) => ({ title: a.title, ok: false, output: "خطا: به حساب هوشی متصل نیستید.", rounds: 0, steps: 0, files: [] }));
 
-    // the API allows a few in-flight requests per account; more than that is refused with 429, which used to
-    // show up as failed agents. Run the batch through a slot queue instead of firing all of them at once.
+    // bound the fan-out in case the model ever ask for more than one batch's worth at once; a full batch of 8
+    // fits the server's limit, and a refusal is retried rather than shown as a failure
     const slots = Math.max(1, Math.min(agents.length, SUBAGENT_CONCURRENCY));
     let active = 0;
     const waiters: (() => void)[] = [];
