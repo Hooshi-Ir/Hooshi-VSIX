@@ -3,6 +3,11 @@
 export const CHARS_PER_TOKEN = 3.5;
 /** used when the catalog does not report a context window */
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
+/**
+ * Default compaction ceiling (~126 KB UTF-8): keeps requests well below the ~168 KB upstream relay prompt
+ * buffer where tail truncation begins, while auto-compacting smoothly at 80% (~28.8K tokens / ~100 KB).
+ */
+export const DEFAULT_COMPACT_AT = 36_000;
 export const WARN_RATIO = 0.8;
 /** auto-compact runs a little before the window is full, so the summarising request itself still fits */
 export const AUTO_COMPACT_RATIO = 0.8;
@@ -10,8 +15,18 @@ export const AUTO_COMPACT_RATIO = 0.8;
 export const BUDGET_RATIO = 0.9;
 export const TOOL_RESULT_LIMIT = 20_000;
 
+/**
+ * UTF-8 byte-aware token estimate: ASCII averages ~3.5 bytes/token, while multi-byte Persian/Arabic characters
+ * take 2+ UTF-8 bytes and tokenize ~2× denser per UTF-16 code unit.
+ */
 export function estimateTokens(text: string | null | undefined): number {
-  return text ? Math.ceil(text.length / CHARS_PER_TOKEN) : 0;
+  if (!text) return 0;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+  }
+  return Math.ceil(bytes / CHARS_PER_TOKEN);
 }
 
 interface MessageLike {

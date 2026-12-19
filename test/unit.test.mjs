@@ -837,3 +837,56 @@ test("buildMessages & trimStoredApiContent: active user prompt is NEVER dropped 
     }
   }
 });
+
+// ------------------------------------------------------------------ v1.0.2 vscode-userdata images & relay ceiling
+
+test("v1.0.2: vscode-userdata:/ single-slash image URIs load properly after reload, and Persian UTF-8 tokens are byte-accurate", async () => {
+  const { ChatViewProvider, imageUri } = require("../out-test/chatView.js");
+
+  // 1. UTF-8 byte-aware Persian token estimation + relay-safe 36K default ceiling
+  assert.equal(ctxm.DEFAULT_COMPACT_AT, 36_000);
+  assert.equal(ctxm.estimateTokens("a".repeat(35)), 10);
+  assert.equal(ctxm.estimateTokens("س".repeat(35)), 20, "2-byte UTF-8 Persian characters count 2× ASCII");
+
+  // 2. Single-slash vscode-userdata:/ URI parsing (vs Windows C:\ drive paths)
+  const u1 = imageUri("vscode-userdata:/home/user/.config/Code/User/globalStorage/hooshi.hooshi-ai/pasted/img.png");
+  assert.equal(u1.scheme, "vscode-userdata");
+  assert.equal(u1.path, "/home/user/.config/Code/User/globalStorage/hooshi.hooshi-ai/pasted/img.png");
+  const uWin = imageUri("C:\\Users\\dev\\shot.png");
+  assert.equal(uWin.scheme, "file");
+
+  // 3. End-to-end warmImages + buildMessages with a real PNG referenced via vscode-userdata:/
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const tmpPng = path.join(os.tmpdir(), `hooshi-test-${Date.now()}.png`);
+  // 1x1 valid PNG magic + IHDR
+  const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+  fs.writeFileSync(tmpPng, pngBytes);
+  try {
+    const view = Object.create(ChatViewProvider.prototype);
+    Object.assign(view, {
+      imageUrls: new Map(),
+      ctx: { globalState: { get: () => "manual" } },
+      models: { currentInfo: () => ({ contextWindow: 1_000_000, maxOutput: 128_000, capabilities: ["tools", "vision", "reasoning"] }) },
+      roots: () => [{ name: "hooshi", fsPath: "/tmp/hooshi" }],
+    });
+    const conv = {
+      id: "c_img",
+      title: "img",
+      createdAt: 0,
+      updatedAt: 0,
+      messages: [
+        { role: "user", content: "اسکرین شات را ببین", images: [`vscode-userdata:${tmpPng}`] },
+      ],
+    };
+    await view.warmImages(conv);
+    const outgoing = view.buildMessages(true, conv);
+    assert.equal(outgoing[1].role, "user");
+    assert.equal(outgoing[1].images?.length, 1, "pasted vscode-userdata image must reach the vision model");
+    assert.ok(outgoing[1].images[0].startsWith("data:image/png;base64,"));
+    assert.ok(!outgoing[1].content.includes("در دسترس نیست"));
+  } finally {
+    try { fs.unlinkSync(tmpPng); } catch { /* ignore */ }
+  }
+});

@@ -108,9 +108,13 @@ function migrateImages(c: Conversation, pasted: string): Conversation {
   return changed ? { ...c, messages } : c;
 }
 
-/** Stored image references are URIs (file:, vscode-remote:, …); very old ones are bare absolute paths. */
-function imageUri(ref: string): vscode.Uri {
-  return ref.includes("://") ? vscode.Uri.parse(ref) : vscode.Uri.file(ref);
+/**
+ * Stored image references are URIs (`file:///…`, `vscode-userdata:/…`, `vscode-remote://…`);
+ * very old ones are bare absolute paths (`/home/…` or `C:\…`).
+ * Schemes with empty authority (such as `vscode-userdata:/home/…`) have a single slash `:/`, not `://`!
+ */
+export function imageUri(ref: string): vscode.Uri {
+  return /^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(ref) ? vscode.Uri.parse(ref) : vscode.Uri.file(ref);
 }
 
 /** One agent run: its abort handle and the conversation it belongs to. */
@@ -294,6 +298,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 
   private async state(): Promise<UiState> {
     this.signedIn = await this.auth.isSignedIn();
+    await this.warmImages(this.conversation);
     const info = this.models.currentInfo();
     const agent = this.agentStatus();
     const window = this.usableContext();
@@ -779,13 +784,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     this.imageUrls.set(url, data);
   }
 
-  /** Read every image of the conversation into the cache (any scheme: file:, vscode-remote:, …). */
+  /** Read every image of the conversation into the cache (any scheme: file:, vscode-userdata:, vscode-remote:, …). */
   private async warmImages(conv: Conversation = this.conversation): Promise<void> {
     for (const m of conv.messages) {
       for (const url of m.images ?? []) {
         if (this.imageUrls.has(url)) continue;
         try {
-          const data = imageDataUrl(await vscode.workspace.fs.readFile(imageUri(url)));
+          const bytes = await this.readImageBytes(url);
+          const data = bytes ? imageDataUrl(bytes) : undefined;
           if (data) this.rememberImage(url, data);
         } catch {
           /* deleted since: imagesFor tells the model so */
@@ -794,12 +800,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     }
   }
 
-  /** data: URLs of a user message's images for a vision model; for other models a note replaces them. */
-  private imagesFor(m: StoredMessage): { images?: string[]; content?: string } {
+  private async readImageBytes(ref: string): Promise<Uint8Array | undefined> {
+    const uri = imageUri(ref);
+    try {
+      return await vscode.workspace.fs.readFile(uri);
+    } catch {
+      const localPath = uri.fsPath || uri.path;
+      if (localPath && fs.existsSync(localPath)) {
+        return await fs.promises.readFile(localPath);
+      }
+      return undefined;
+    }
+  }
+
+  /**
+   * data: URLs of a user message's images for a vision model; for non-vision models a note replaces them.
+   * `keepBytes`: older image turns (>3 image turns back) send a lightweight placeholder instead of re-uploading
+   * megabytes of stale base64 PNGs on every subsequent tool step.
+   */
+  private imagesFor(m: StoredMessage, keepBytes = true): { images?: string[]; content?: string } {
     if (!m.images?.length) return {};
-    const urls = m.images.map((u) => this.imageData(u)).filter((u): u is string => !!u);
     const names = m.images.map((u) => path.basename(imageUri(u).path || u)).join(", ");
-    if (!this.models.currentInfo()?.capabilities.includes("vision")) {
+    if (!keepBytes) {
+      return { content: `${m.apiContent ?? m.content}\n\n[Earlier attached image(s): ${names}]` };
+    }
+    const urls = m.images.map((u) => this.imageData(u)).filter((u): u is string => !!u);
+    const info = this.models.currentInfo();
+    if (info && !info.capabilities.includes("vision")) {
       return { content: `${m.apiContent ?? m.content}\n\n[${m.images.length} image(s) attached (${names}) — this model cannot see images; tell the user to pick a vision model to analyse them.]` };
     }
     // a picture whose file is gone: tell the model instead of silently pretending the user sent nothing
@@ -817,7 +844,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     conv: Conversation = this.conversation,
   ): { msgs: ChatMessage[]; kind: "user" | "summary" | "assistant" }[] {
     const groups: { msgs: ChatMessage[]; kind: "user" | "summary" | "assistant" }[] = [];
-    for (const m of conv.messages) {
+    // Keep full base64 bytes for the 3 most recent user messages with images (always including the latest message)
+    const imageMsgIndexes = conv.messages
+      .map((m, idx) => (m.role === "user" && !m.queued && m.images?.length ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const recentImageSet = new Set(imageMsgIndexes.slice(-3));
+
+    for (let idx = 0; idx < conv.messages.length; idx++) {
+      const m = conv.messages[idx];
       if (m.error && !m.toolCalls?.length) continue;
       if (m.pending && !m.toolCalls?.length) continue;
       if (m.kind === "summary") {
@@ -827,7 +861,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       if (m.role === "user") {
         // typed but not sent yet: it belongs to the next request, not this one
         if (m.queued) continue;
-        groups.push({ kind: "user", msgs: [{ role: "user", content: m.apiContent ?? m.content, ...this.imagesFor(m) }] });
+        groups.push({ kind: "user", msgs: [{ role: "user", content: m.apiContent ?? m.content, ...this.imagesFor(m, recentImageSet.has(idx)) }] });
         continue;
       }
       const calls = m.toolCalls ?? [];
@@ -1498,17 +1532,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const agent = this.agentStatus().enabled;
     const before = this.estimateContext(agent, conv);
     const window = this.models.currentInfo()?.contextWindow || DEFAULT_CONTEXT_WINDOW;
-    const maxChars = Math.floor(window * 3.5 * 0.6);
+    // Stay safely under the ~168 KB upstream relay prompt buffer so the summarisation instruction at the end is never clipped
+    const maxChars = Math.min(105_000, Math.floor(window * 3.5 * 0.6));
     let transcript = msgs
       .slice(0, split)
       .map((m) => {
         if (m.kind === "summary") return `[Earlier summary]\n${m.content}`;
-        if (m.role === "user") return `USER:\n${m.apiContent ?? m.content}`;
+        if (m.role === "user") {
+          const raw = m.apiContent ?? m.content;
+          return `USER:\n${raw.length > 8_000 ? trimStoredApiContent(raw, 8_000) : raw}`;
+        }
         const calls = (m.toolCalls ?? []).map((c) => `TOOL CALL ${c.function.name} ${c.function.arguments.slice(0, 500)}\nRESULT: ${(m.toolResults?.[c.id] ?? "").slice(0, 1500)}`);
         return [`ASSISTANT:\n${m.content}`, ...calls].join("\n");
       })
       .join("\n\n");
-    if (transcript.length > maxChars) transcript = `${transcript.slice(0, maxChars / 3)}\n…\n${transcript.slice(transcript.length - (maxChars * 2) / 3)}`;
+    if (transcript.length > maxChars) transcript = `${transcript.slice(0, Math.floor(maxChars / 3))}\n…\n${transcript.slice(transcript.length - Math.floor((maxChars * 2) / 3))}`;
 
     this.compacting = true;
     await this.pushState();

@@ -1,7 +1,12 @@
 // Just enough of the vscode API for unit-testing modules outside VS Code.
 class Uri {
-  constructor(fsPath) { this.fsPath = fsPath; this.scheme = "file"; this.path = fsPath; }
-  static file(p) { return new Uri(p); }
+  constructor(fsPath, scheme = "file") { this.fsPath = fsPath; this.scheme = scheme; this.path = fsPath; }
+  static file(p) { return new Uri(p, "file"); }
+  static parse(s) {
+    const m = /^([a-zA-Z][a-zA-Z0-9+.-]+):(?:\/\/[^/]*)?(.*)$/.exec(s);
+    return m ? new Uri(m[2], m[1].toLowerCase()) : new Uri(s, "file");
+  }
+  toString() { return this.scheme === "file" ? `file://${this.path}` : `${this.scheme}:${this.path}`; }
 }
 module.exports = {
   Uri,

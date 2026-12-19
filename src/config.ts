@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { DEFAULT_COMPACT_AT } from "./context";
 
 const cfg = () => vscode.workspace.getConfiguration("hooshi");
 const trim = (u: string) => u.replace(/\/+$/, "");
@@ -15,7 +16,11 @@ export const config = {
   showReasoning: () => cfg().get<boolean>("showReasoning") ?? true,
   autoCompact: () => cfg().get<boolean>("autoCompact") ?? true,
   /** once the chat passes this many tokens it is compacted, and no request carries more (0 = derive from the model window) */
-  compactAt: () => Math.max(0, cfg().get<number>("compactAt") ?? 250_000),
+  compactAt: () => {
+    const raw = cfg().get<number>("compactAt") ?? DEFAULT_COMPACT_AT;
+    // Migrate legacy 250_000 default down to DEFAULT_COMPACT_AT so the upstream relay (~168 KB cap) never clips the tail
+    return raw === 250_000 ? DEFAULT_COMPACT_AT : Math.max(0, raw);
+  },
   agent: {
     enabled: () => cfg().get<boolean>("agent.enabled") ?? true,
     allowedCommands: () => (cfg().get<string[]>("agent.allowedCommands") ?? []).filter((c) => typeof c === "string" && c.trim()),

@@ -93,6 +93,20 @@ function renderMarkdown(src: string): string {
 
 // ------------------------------------------------------------------ pasted / dropped files
 
+/** Extract files from a paste or drop DataTransfer (handles both `files` and `items` across Linux/macOS/Windows). */
+function transferFiles(dt?: DataTransfer | null): File[] {
+  if (!dt) return [];
+  if (dt.files && dt.files.length > 0) return [...dt.files];
+  const out: File[] = [];
+  for (const item of [...(dt.items ?? [])]) {
+    if (item.kind === "file") {
+      const f = item.getAsFile();
+      if (f) out.push(f);
+    }
+  }
+  return out;
+}
+
 const MAX_PASTE_BYTES = 10 * 1024 * 1024;
 
 async function sendFiles(files: File[]): Promise<void> {
@@ -1539,16 +1553,7 @@ function inputElement(): HTMLTextAreaElement {
   };
   // Ctrl+V of a screenshot / copied files, and files dropped on the composer, become attachments
   ta.onpaste = (e) => {
-    const files = [...(e.clipboardData?.files ?? [])];
-    if (!files.length) return;
-    e.preventDefault();
-    void sendFiles(files);
-  };
-  ta.ondragover = (e) => {
-    if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
-  };
-  ta.ondrop = (e) => {
-    const files = [...(e.dataTransfer?.files ?? [])];
+    const files = transferFiles(e.clipboardData);
     if (!files.length) return;
     e.preventDefault();
     void sendFiles(files);
@@ -1646,6 +1651,20 @@ function buildComposer(): HTMLElement {
   const slashBox = h("div", { class: "slash-menu", id: "slash" });
   const menuBox = h("div", { id: "menu" });
   const box = h("div", { class: "composer-box" }, chipBox, ta, bar);
+  box.ondragover = (e) => {
+    if (e.dataTransfer?.types.includes("Files")) {
+      e.preventDefault();
+      box.classList.add("drag-over");
+    }
+  };
+  box.ondragleave = () => box.classList.remove("drag-over");
+  box.ondrop = (e) => {
+    box.classList.remove("drag-over");
+    const files = transferFiles(e.dataTransfer);
+    if (!files.length) return;
+    e.preventDefault();
+    void sendFiles(files);
+  };
   const wrap = h("div", { class: "composer" }, slashBox, menuBox, box);
   composerUi = { wrap, box, modelDot, modelName, modelSub, modePill, agentsPill, agentsPillCount, modeLabel, action, chipBox, slashBox, menuBox };
   return wrap;

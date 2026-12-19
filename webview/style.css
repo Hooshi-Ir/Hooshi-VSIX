@@ -909,6 +909,11 @@ button:disabled { opacity: 0.42; cursor: default; pointer-events: none; }
 .composer-box.is-busy {
   border-color: rgba(244, 63, 94, 0.42);
 }
+.composer-box.drag-over {
+  border-color: var(--brand-2);
+  box-shadow: 0 0 0 3px rgba(244, 63, 94, 0.25), 0 18px 40px -18px var(--brand-glow);
+  background: linear-gradient(180deg, rgba(38, 18, 28, 0.96), rgba(16, 13, 20, 0.96));
+}
 
 .chips { display: flex; flex-wrap: wrap; gap: 5px; padding: 7px 10px 0; }
 .chip {
