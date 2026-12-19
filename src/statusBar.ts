@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { AuthManager } from "./auth";
+import { ChatViewProvider } from "./chatView";
 import { billingUrl, config } from "./config";
 import { ModelStore } from "./models";
 
@@ -8,7 +9,7 @@ export class StatusBar implements vscode.Disposable {
   private readonly account = vscode.window.createStatusBarItem("hooshi.account", vscode.StatusBarAlignment.Right, 99);
   private readonly disposables: vscode.Disposable[];
 
-  constructor(private readonly auth: AuthManager, private readonly models: ModelStore) {
+  constructor(private readonly auth: AuthManager, private readonly models: ModelStore, private readonly chat?: ChatViewProvider) {
     this.model.name = "هوشی — مدل";
     this.account.name = "هوشی — اشتراک / کیف پول API";
     this.disposables = [
@@ -18,22 +19,26 @@ export class StatusBar implements vscode.Disposable {
       models.onDidChange(() => void this.update()),
       vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration("hooshi") && void this.update()),
     ];
+    if (chat) this.disposables.push(chat.onDidChangeUpdate(() => void this.update()));
     void this.update();
   }
 
   private async update(): Promise<void> {
     const signedIn = await this.auth.isSignedIn();
+    const upd = this.chat?.hasPendingUpdate;
+    const updIcon = upd ? " $(arrow-circle-up)" : "";
+    const updLine = upd ? `\nنسخهٔ جدید ${upd.version} آمادهٔ نصب است.` : "";
     if (!signedIn) {
-      this.model.text = "$(sparkle) هوشی: ورود";
-      this.model.tooltip = "اتصال VS Code به حساب هوشی";
-      this.model.command = "hooshi.switchMode";
+      this.model.text = `$(sparkle) هوشی: ورود${updIcon}`;
+      this.model.tooltip = `اتصال VS Code به حساب هوشی${updLine}`;
+      this.model.command = upd ? "hooshi.checkForUpdates" : "hooshi.switchMode";
       this.model.show();
       this.account.hide();
       return;
     }
     const inline = config.inline.enabled() ? " $(lightbulb-autofix)" : "";
-    this.model.text = `$(sparkle) هوشی: ${this.models.displayName()}${inline}`;
-    this.model.tooltip = `مدل فعلی: ${this.models.current}\nبرای تغییر کلیک کنید.${inline ? "\nتکمیل خودکار روشن است." : ""}`;
+    this.model.text = `$(sparkle) هوشی: ${this.models.displayName()}${inline}${updIcon}`;
+    this.model.tooltip = `مدل فعلی: ${this.models.current}\nبرای تغییر کلیک کنید.${inline ? "\nتکمیل خودکار روشن است." : ""}${updLine}`;
     this.model.command = "hooshi.selectModel";
     this.model.show();
     const acc = this.models.account;

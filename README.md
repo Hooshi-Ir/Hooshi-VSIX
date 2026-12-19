@@ -1,4 +1,8 @@
-# هوشی برای VS Code — Hooshi
+<div align="center">
+  <img src="media/banner.png" alt="هوشی — دستیار و ایجنت هوشمند کدنویسی در VS Code" width="100%" />
+</div>
+
+# هوشی برای VS Code — Hooshi AI
 
 <div dir="rtl">
 

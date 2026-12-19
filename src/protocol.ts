@@ -109,6 +109,17 @@ export const PERMISSION_MODES: { id: PermissionMode; label: string; description:
   { id: "auto", label: "خودکار", description: "پس از یک بار تأیید، همهٔ فرمان‌ها و ویرایش‌ها را بدون پرسیدن اجرا می‌کند", icon: "bolt" },
 ];
 
+export interface UiUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  notes?: string;
+  releaseUrl: string;
+  downloadUrl?: string;
+  /** true when the modal dialog should be presented (false when snoozed for this session, though topbar pill remains) */
+  showDialog: boolean;
+  installing?: boolean;
+}
+
 export interface UiState {
   signedIn: boolean;
   mode?: Mode;
@@ -148,6 +159,8 @@ export interface UiState {
   tasks: UiTask[];
   /** sub-agents started in this conversation (spawn_agents), newest run first */
   agents: UiSubagent[];
+  /** set when a newer extension release is available and has not been permanently dismissed */
+  update?: UiUpdateInfo;
 }
 
 /** A conversation the agent is still working on in the background. */
@@ -213,4 +226,8 @@ export type FromWebview =
   | { type: "compact"; focus?: string }
   | { type: "slash"; name: string; arg: string }
   | { type: "loadUsage"; days?: number }
-  | { type: "openInEditor" };
+  | { type: "openInEditor" }
+  | { type: "updateNow" }
+  | { type: "snoozeUpdate" }
+  | { type: "dismissUpdate"; version: string }
+  | { type: "openUpdateDialog" };

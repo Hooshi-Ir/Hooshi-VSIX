@@ -2,10 +2,14 @@
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
   "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT و Gemini داخل VS Code؛ با اشتراک هوشی یا کلید API.",
-  "version": "0.6.1",
+  "version": "1.0.0",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#08080c",
+    "theme": "dark"
+  },
   "homepage": "https://hooshi.ai/docs/vscode",
   "bugs": {
     "url": "https://github.com/Hooshi-Ir/Hooshi-VSIX/issues"
@@ -204,6 +208,12 @@
         "title": "فشرده‌سازی تاریخچهٔ گفتگو",
         "category": "Hooshi",
         "icon": "$(fold)"
+      },
+      {
+        "command": "hooshi.checkForUpdates",
+        "title": "بررسی نسخهٔ جدید افزونه",
+        "category": "Hooshi",
+        "icon": "$(cloud-download)"
       }
     ],
     "submenus": [
@@ -317,6 +327,11 @@
         {
           "command": "hooshi.compact",
           "group": "2_chat@1",
+          "when": "view == hooshi.chat"
+        },
+        {
+          "command": "hooshi.checkForUpdates",
+          "group": "2_chat@2",
           "when": "view == hooshi.chat"
         }
       ],

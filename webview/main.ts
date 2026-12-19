@@ -26,7 +26,7 @@ import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { Marked } from "marked";
 import { PERMISSION_MODES, SLASH_COMMANDS } from "../src/protocol";
-import type { Effort, FromWebview, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep, UiUsage } from "../src/protocol";
+import type { Effort, FromWebview, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep, UiUpdateInfo, UiUsage } from "../src/protocol";
 
 declare function acquireVsCodeApi(): { postMessage(m: FromWebview): void; getState(): { draft?: string } | undefined; setState(s: { draft?: string }): void };
 
@@ -57,6 +57,11 @@ const SAFE_TAG = /^<\/?(kbd|br|sub|sup|b|i|strong|em|u|s|mark|small)\s*\/?>$/i;
 /** code blocks of the current render, referenced from buttons by index */
 let codeBlocks: { code: string; lang: string }[] = [];
 
+const CODE_COPY_SVG = `<svg viewBox="0 0 24 24" class="code-ic" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+const CODE_INSERT_SVG = `<svg viewBox="0 0 24 24" class="code-ic" aria-hidden="true"><path d="M15 10l-5 5-5-5"/><path d="M10 15V3"/><path d="M4 20h16"/></svg>`;
+const CODE_APPLY_SVG = `<svg viewBox="0 0 24 24" class="code-ic" aria-hidden="true"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M19 16v6M16 19h6"/></svg>`;
+const CODE_NEW_SVG = `<svg viewBox="0 0 24 24" class="code-ic" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M12 18v-6M9 15h6"/></svg>`;
+
 const md = new Marked({
   gfm: true,
   breaks: false,
@@ -70,8 +75,9 @@ const md = new Marked({
       } catch {
         html = esc(text);
       }
-      return `<div class="code" dir="ltr"><div class="code-bar"><span class="code-lang">${esc(language || "code")}</span><span class="code-actions">
-<button data-act="copy" data-i="${i}" title="کپی">کپی</button><button data-act="insert" data-i="${i}" title="درج در محل نشانگر">درج</button><button data-act="apply" data-i="${i}" title="نمایش تفاوت و اعمال در فایل">اعمال</button><button data-act="newFile" data-i="${i}" title="باز کردن در فایل جدید">فایل جدید</button>
+      const lines = text.split("\n").length;
+      return `<div class="code" dir="ltr"><div class="code-bar"><span class="code-meta"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="code-lang">${esc(language || "code")}</span><span class="code-lines">${lines}L</span></span><span class="code-actions">
+<button data-act="copy" data-i="${i}" title="کپی در کلیپ‌بورد">${CODE_COPY_SVG}<span>کپی</span></button><button data-act="insert" data-i="${i}" title="درج در محل نشانگر">${CODE_INSERT_SVG}<span>درج</span></button><button data-act="apply" data-i="${i}" class="act-apply" title="نمایش تفاوت (Diff) و اعمال در فایل">${CODE_APPLY_SVG}<span>اعمال</span></button><button data-act="newFile" data-i="${i}" title="باز کردن در فایل جدید">${CODE_NEW_SVG}<span>فایل جدید</span></button>
 </span></div><pre><code class="hljs">${html}</code></pre></div>`;
     },
     // model output is untrusted: never render raw HTML, except a few attribute-less formatting tags (<kbd>Ctrl</kbd>, <br>…)
@@ -151,11 +157,13 @@ window.addEventListener("message", (e: MessageEvent<ToWebview>) => {
     case "showHistory":
       showHistory = true;
       showUsage = false;
+      showAgents = false;
       render();
       break;
     case "showUsage":
       showUsage = true;
       showHistory = false;
+      showAgents = false;
       usage = { ...usage, loading: true };
       render();
       break;
@@ -195,6 +203,7 @@ interface UiShell {
   agents: HTMLElement;
   footer: HTMLElement;
   reason: HTMLElement;
+  modal: HTMLElement;
 }
 let uiShell: UiShell | undefined;
 
@@ -207,7 +216,10 @@ function render(): void {
   if (!state.signedIn) {
     uiShell = undefined;
     codeBlocks = [];
-    app.replaceChildren(signInScreen());
+    const screen = signInScreen();
+    const dlg = state.update?.showDialog ? updateDialog(state.update) : undefined;
+    if (dlg) screen.append(dlg);
+    app.replaceChildren(screen);
     return;
   }
   const list = document.getElementById("messages");
@@ -224,7 +236,7 @@ function render(): void {
     }
   }
   codeBlocks = [];
-  const bar = topBar();
+  const bar = topBar(state);
   uiShell.topbar.replaceChildren(...bar.childNodes);
   const tasks = tasksBar(state);
   uiShell.tasks.replaceChildren(...(tasks ? [tasks] : []));
@@ -236,6 +248,7 @@ function render(): void {
   const agents = agentsPanel(state);
   uiShell.agents.replaceChildren(...(agents ? [agents] : []));
   uiShell.reason.replaceChildren(...(!state.agent.enabled && state.agent.reason ? [agentReason(state)] : []));
+  uiShell.modal.replaceChildren(...(state.update?.showDialog ? [updateDialog(state.update)] : []));
   renderChips();
   stickyKey = "";
   const next = document.getElementById("messages");
@@ -253,8 +266,9 @@ function buildShell(): UiShell {
   const agents = h("div", { id: "agents" });
   const reason = h("div", { id: "reason" });
   const footerSlot = h("div", { id: "footer" });
-  const root = h("div", { class: "chat" }, topbar, tasks, body, plan, agents, buildComposer(), footerSlot, reason);
-  return { root, topbar, tasks, body, plan, agents, footer: footerSlot, reason };
+  const modal = h("div", { id: "update-modal" });
+  const root = h("div", { class: "chat" }, topbar, tasks, body, plan, agents, buildComposer(), footerSlot, reason, modal);
+  return { root, topbar, tasks, body, plan, agents, footer: footerSlot, reason, modal };
 }
 
 /** text selected in the transcript, kept across a rebuild (copying a reply while it streams) */
@@ -286,10 +300,21 @@ function restoreSelection(saved: { text: string; offset: number } | undefined): 
   }
 }
 
-/** The cat logo; its URL comes from the host page (webview resource URIs differ per session). */
-function logoMark(size = ""): HTMLElement | undefined {
-  const src = document.body.dataset.logo;
-  return src ? h("img", { class: `logo-mark ${size}`.trim(), src, alt: "", "aria-hidden": "true", width: "88", height: "88" }) : undefined;
+// ------------------------------------------------------------------ media helpers
+
+function mediaUrl(kind: "logo" | "mascotCode" | "mascotAgent" | "avatar"): string | undefined {
+  return document.body.dataset[kind] || document.body.dataset.logo;
+}
+
+/** Mascot illustration element; uses Nano Banana poses seamlessly blended over the 3D stage. */
+function mascotImg(kind: "logo" | "mascotCode" | "mascotAgent", cls = ""): HTMLElement | undefined {
+  const src = mediaUrl(kind);
+  return src ? h("img", { class: `logo-mark ${cls}`.trim(), src, alt: "", "aria-hidden": "true" }) : undefined;
+}
+
+function avatarImg(cls = "avatar"): HTMLElement | undefined {
+  const src = mediaUrl("avatar");
+  return src ? h("img", { class: cls, src, alt: "هوشی", width: "28", height: "28" }) : undefined;
 }
 
 /**
@@ -322,30 +347,11 @@ function heroStage(size: "lg" | "sm" = "lg"): HTMLElement {
       h("div", { class: "hero-moon m2" }),
       h("div", { class: "hero-moon m3" }),
     ),
-    // floating glass tiles: code, bolt, chat, gauge
+    // floating glass tiles: code, bolt, network, sparkle
     tile("t1", "m16 18 6-6-6-6M8 6l-6 6 6 6"),
     tile("t2", "M13 2 3 14h9l-1 8 10-12h-9l1-8z"),
-    tile("t3", "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"),
-    tile("t4", "M12 14l4-4M3.3 19a10 10 0 1 1 17.4 0"),
-  );
-}
-
-function signInScreen(): HTMLElement {
-  const btn1 = h("button", { class: "primary" }, "ورود با حساب هوشی");
-  btn1.onclick = () => send({ type: "signIn" });
-  const btn2 = h("button", { class: "secondary" }, "استفاده با کلید API");
-  btn2.onclick = () => send({ type: "useApiKey" });
-  return h(
-    "div",
-    { class: "welcome hero-wrap", dir: "rtl" },
-    heroStage("lg"),
-    logoMark(),
-    h("div", { class: "logo" }, "هوشی"),
-    h("p", {}, "دستیار کدنویسی هوشی: Claude، GPT و Gemini داخل VS Code."),
-    btn1,
-    h("p", { class: "hint" }, "با اشتراک هوشی: مصرف از همان سقف ۵ ساعته و هفتگی پلن شما (حداکثر ۳ دستگاه). در مرورگر وارد می‌شوید و اتصال را تأیید می‌کنید."),
-    btn2,
-    h("p", { class: "hint" }, "با کلید API (hk-…): پرداخت به‌ازای مصرف با قیمت API از کیف پول API، بدون محدودیت پلن."),
+    tile("t3", "M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9zM5 19l1 2 1-2 2-1-2-1-1-2-1 2-2 1z"),
+    tile("t4", "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9"),
   );
 }
 
@@ -366,10 +372,31 @@ const ICON_PATHS: Record<string, string> = {
   newchat: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z",
   upload: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12",
   file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h5",
+  filePlus: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M12 18v-6M9 15h6",
+  folder: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z",
+  search: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.35-4.35",
+  edit: "M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z",
+  terminal: "m4 17 6-6-6-6M12 19h8",
+  alert: "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01",
+  network: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9",
+  sparkle: "M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9zM5 19l1 2 1-2 2-1-2-1-1-2-1 2-2 1z",
+  brain: "M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-2.04zM14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-2.04z",
+  layers: "m12 2 10 5-10 5L2 7l10-5zM2 17l10 5 10-5M2 12l10 5 10-5",
+  flask: "M9 3h6M10 3v5.4L5.2 17A2 2 0 0 0 7 20h10a2 2 0 0 0 1.8-3L14 8.4V3",
+  bug: "m8 2 1.88 1.88M14.12 3.88 16 2M9 7.13v-1a3 3 0 1 1 6 0v1M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6M12 20v-9M6.53 9C4.6 8.8 3 7.1 3 5M6 13H2M3 21c0-2.1 1.7-3.9 3.8-4M20.97 5c0 2.1-1.6 3.8-3.5 4M22 13h-4M17.2 17c2.1.1 3.8 1.9 3.8 4",
+  key: "m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4",
+  user: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
+  wallet: "M21 12V7H5a2 2 0 0 1 0-4h14v4M3 5v14a2 2 0 0 0 2 2h16v-5M18 12a2 2 0 0 0 0 4h4v-4z",
+  arrowDown: "M12 5v14M19 12l-7 7-7-7",
+  arrowUp: "M12 19V5M5 12l7-7 7 7",
   up: "M12 19V5M5 12l7-7 7 7",
   stop: "M7 7h10v10H7z",
   lock: "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
   gauge: "M12 14l4-4M3.3 19a10 10 0 1 1 17.4 0",
+  shield: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
+  refresh: "M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15",
+  back: "M19 12H5M12 19l-7-7 7-7",
+  rocket: "M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09zM12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2zM9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5",
 };
 
 function icon(name: string, cls = "ic"): SVGSVGElement {
@@ -391,6 +418,49 @@ function iconButton(name: string, title: string, onClick: () => void, active = f
   return b;
 }
 
+// ------------------------------------------------------------------ welcome / sign-in screen
+
+function signInScreen(): HTMLElement {
+  const btn1 = h("button", { class: "primary auth-btn" }, icon("sparkle", "ic"), h("span", {}, "ورود با حساب هوشی"));
+  btn1.onclick = () => send({ type: "signIn" });
+
+  const btn2 = h("button", { class: "secondary auth-btn" }, icon("key", "ic"), h("span", {}, "استفاده با کلید API"));
+  btn2.onclick = () => send({ type: "useApiKey" });
+
+  const badges = h(
+    "div",
+    { class: "welcome-badges" },
+    h("span", { class: "w-badge" }, icon("sparkle", "ic"), "Claude · GPT · Gemini"),
+    h("span", { class: "w-badge" }, icon("network", "ic"), "چند ایجنت موازی"),
+    h("span", { class: "w-badge" }, icon("shield", "ic"), "بدون فیلترشکن"),
+  );
+
+  const card1 = h(
+    "div",
+    { class: "auth-card featured" },
+    btn1,
+    h("p", { class: "hint" }, "مصرف از همان سقف ۵ ساعته و هفتگی اشتراک وب‌اپ (تا ۳ دستگاه هم‌زمان). در مرورگر وارد می‌شوید و اتصال تأیید می‌شود."),
+  );
+
+  const card2 = h(
+    "div",
+    { class: "auth-card" },
+    btn2,
+    h("p", { class: "hint" }, "پرداخت تومانی به‌ازای مصرف از کیف پول API با کلید ", h("code", { dir: "ltr" }, "hk-…"), " بدون محدودیت پلن."),
+  );
+
+  return h(
+    "div",
+    { class: "welcome hero-wrap", dir: "rtl" },
+    heroStage("lg"),
+    h("div", { class: "mascot-halo" }, mascotImg("logo", "hero-mascot")),
+    h("div", { class: "brand-lockup" }, h("div", { class: "logo" }, "هوشی"), h("span", { class: "brand-tag", dir: "ltr" }, "Hooshi AI")),
+    h("p", { class: "welcome-sub" }, "دستیار و ایجنت هوشمند کدنویسی داخل VS Code"),
+    badges,
+    h("div", { class: "auth-cards" }, card1, card2),
+  );
+}
+
 /** Agents still working on other conversations; a click jumps to that conversation. */
 function tasksBar(s: UiState): HTMLElement | undefined {
   if (!s.tasks.length) return undefined;
@@ -407,7 +477,7 @@ function tasksBar(s: UiState): HTMLElement | undefined {
     row.onclick = () => send({ type: "loadConversation", id: t.conversationId });
     return row;
   });
-  return h("div", { class: "tasks", dir: "rtl" }, h("div", { class: "tasks-head" }, h("span", {}, `🤖 ${fa(s.tasks.length)} ایجنت در حال کار`)), ...rows);
+  return h("div", { class: "tasks", dir: "rtl" }, h("div", { class: "tasks-head" }, icon("network", "ic"), h("span", {}, `${fa(s.tasks.length)} ایجنت پس‌زمینه در حال کار`)), ...rows);
 }
 
 // ---------------------------------------------------------------- the full agents view
@@ -423,14 +493,22 @@ const faDur = (ms: number) => {
  */
 function agentsView2(s: UiState): HTMLElement {
   const box = h("div", { class: "agents-view", id: "messages", dir: "rtl" });
-  const close = h("button", { class: "link" }, "بازگشت به گفتگو");
+  const close = h("button", { class: "back-pill" }, h("span", {}, "بازگشت به گفتگو"), icon("back", "ic"));
   close.onclick = () => {
     showAgents = false;
     render();
   };
   if (!s.agents.length) {
-    box.append(h("div", { class: "section-title row" }, h("span", {}, "ایجنت‌ها"), h("span", { class: "spacer" }), close));
-    box.append(h("p", { class: "hint" }, "در این گفتگو هنوز ایجنتی ساخته نشده. هوشی وقتی کار به چند بخش مستقل تقسیم شود، خودش چند ایجنت موازی می‌سازد."));
+    box.append(h("div", { class: "panel-header" }, h("div", { class: "panel-title" }, icon("network", "ic"), h("span", {}, "مرکز ایجنت‌های موازی")), close));
+    box.append(
+      h(
+        "div",
+        { class: "agents-empty hero-wrap" },
+        mascotImg("mascotAgent", "agent-mascot"),
+        h("div", { class: "agents-empty-title" }, "ارکستراسیون چند ایجنت هم‌زمان"),
+        h("p", { class: "hint" }, "وقتی کاری به چند بخش مستقل تقسیم شود (مثل بررسی چند ماژول، نوشتن تست‌ها یا ریفکتور موازی)، هوشی خودش تا ۸ ایجنت مستقل را هم‌زمان اجرا می‌کند و گزارش زندهٔ هر کدام را اینجا نمایش می‌دهد."),
+      ),
+    );
     return box;
   }
   const groups = new Map<string, UiSubagent[]>();
@@ -441,49 +519,82 @@ function agentsView2(s: UiState): HTMLElement {
   const running = s.agents.filter((a) => a.status === "running" || a.status === "awaiting").length;
   const done = s.agents.filter((a) => a.status === "ok").length;
   const failed = s.agents.filter((a) => a.status === "error").length;
-  box.append(
-    h("div", { class: "section-title row" },
-      h("span", {}, "ایجنت‌های این گفتگو"),
-      h("span", { class: "spacer" }),
-      running ? h("span", { class: "agents-count run" }, `${fa(running)} در حال کار`) : undefined,
-      h("span", { class: "agents-count ok" }, `${fa(done)} موفق`),
-      failed ? h("span", { class: "agents-count err" }, `${fa(failed)} خطا`) : undefined,
-      close,
+
+  const summaryBanner = h(
+    "div",
+    { class: "agents-hero-card" },
+    mascotImg("mascotAgent", "agents-hero-img"),
+    h(
+      "div",
+      { class: "agents-hero-info" },
+      h("div", { class: "agents-hero-title" }, "ایجنت‌های این گفتگو"),
+      h(
+        "div",
+        { class: "agents-hero-badges" },
+        running ? h("span", { class: "status-pill run" }, `${fa(running)} در حال کار`) : undefined,
+        h("span", { class: "status-pill ok" }, `${fa(done)} موفق`),
+        failed ? h("span", { class: "status-pill err" }, `${fa(failed)} خطا`) : undefined,
+      ),
     ),
+    close,
   );
+  box.append(summaryBanner);
+
   for (const agents of groups.values()) {
     const okCount = agents.filter((a) => a.status === "ok").length;
-    const card = h("div", { class: "agents-group" },
-      h("div", { class: "agents-group-head" },
+    const card = h(
+      "div",
+      { class: "agents-group" },
+      h(
+        "div",
+        { class: "agents-group-head" },
+        icon("network", "ic"),
         h("span", { class: "agents-group-title" }, `اجرای موازی · ${fa(agents.length)} ایجنت`),
         h("span", { class: "spacer" }),
-        h("span", { class: "agents-count" }, `${fa(okCount)}/${fa(agents.length)} موفق`),
+        h("span", { class: "agents-count" }, `${fa(okCount)} از ${fa(agents.length)} کامل`),
       ),
     );
     for (const a of agents) {
-      const icon = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "⋯";
+      const iconSym = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "";
       const elapsed = a.startedAt ? (a.endedAt ?? Date.now()) - a.startedAt : 0;
-      const head = h("details", { class: `agent-card ${a.status}`, open: a.status === "running" || a.status === "awaiting" ? true : undefined },
-        h("summary", {},
-          h("span", { class: `agent-icon ${a.status}` }, icon),
+      const head = h(
+        "details",
+        { class: `agent-card ${a.status}`, open: a.status === "running" || a.status === "awaiting" ? true : undefined },
+        h(
+          "summary",
+          {},
+          h("span", { class: `agent-icon ${a.status}` }, a.status === "running" ? h("span", { class: "mini-spin" }) : iconSym),
           h("span", { class: "agent-title", dir: "auto" }, a.title),
           h("span", { class: "spacer" }),
-          a.files?.length ? h("span", { class: "agent-badge" }, `${fa(a.files.length)} فایل`) : undefined,
-          h("span", { class: "agent-badge" }, `${fa(a.steps)} فراخوانی`),
+          a.files?.length ? h("span", { class: "agent-badge files" }, `${fa(a.files.length)} فایل`) : undefined,
+          h("span", { class: "agent-badge" }, `${fa(a.steps)} گام`),
           elapsed ? h("span", { class: "agent-badge muted" }, faDur(elapsed)) : undefined,
         ),
       );
       if (a.task) head.append(h("div", { class: "agent-task" }, h("span", { class: "agent-label" }, "وظیفه"), h("div", { class: "agent-task-text", dir: "auto" }, a.task)));
-      if (a.status === "running" && a.last) head.append(h("div", { class: "agent-now" }, h("span", { class: "agent-label" }, "الان"), h("div", { dir: "auto" }, a.last)));
+      if (a.status === "running" && a.last) head.append(h("div", { class: "agent-now" }, h("span", { class: "agent-label" }, "در حال انجام"), h("div", { dir: "auto" }, a.last)));
       if (a.approval && a.approval.kind !== "edit") head.append(agentApproval(a.approval));
       if (a.files?.length) {
-        head.append(h("div", { class: "agent-block" }, h("div", { class: "agent-label" }, "فایل‌های تغییرکرده"),
-          h("div", { class: "agent-files" }, ...a.files.map((f) => h("span", { class: "chip static", dir: "ltr" }, f)))));
+        head.append(
+          h(
+            "div",
+            { class: "agent-block" },
+            h("div", { class: "agent-label" }, "فایل‌های تغییرکرده"),
+            h("div", { class: "agent-files" }, ...a.files.map((f) => h("span", { class: "chip static file-chip", dir: "ltr" }, icon("file", "ic chip-ic"), f))),
+          ),
+        );
       }
-      if (a.report) head.append(h("div", { class: "agent-block" }, h("div", { class: "agent-label" }, a.status === "ok" ? "گزارش" : "نتیجه"),
-        a.report.length > 40
-          ? h("details", { class: "agent-report" }, h("summary", {}, "نمایش متن"), h("div", { class: "markdown", dir: "auto", html: false }, a.report))
-          : h("div", { class: "agent-report-text", dir: "auto" }, a.report)));
+      if (a.report) {
+        const repBox = h("div", { class: "agent-block" }, h("div", { class: "agent-label" }, a.status === "ok" ? "گزارش نهایی" : "نتیجه"));
+        if (a.report.length > 40) {
+          const mdDiv = h("div", { class: "markdown", dir: "auto" });
+          mdDiv.innerHTML = renderMarkdown(a.report);
+          repBox.append(h("details", { class: "agent-report" }, h("summary", {}, "نمایش گزارش کامل"), mdDiv));
+        } else {
+          repBox.append(h("div", { class: "agent-report-text", dir: "auto" }, a.report));
+        }
+        head.append(repBox);
+      }
       if (a.model) head.append(h("div", { class: "agent-foot" }, h("span", { class: "hint inline" }, `مدل: ${a.model}`)));
       card.append(head);
     }
@@ -492,15 +603,115 @@ function agentsView2(s: UiState): HTMLElement {
   return box;
 }
 
-function topBar(): HTMLElement {
-  const bar = h("div", { class: "topbar", dir: "rtl" }, h("span", { class: "spacer" }));
+/** Encouraging, non-intrusive graphical dialog when a newer extension release is detected. */
+function updateDialog(u: UiUpdateInfo): HTMLElement {
+  const closeX = h("button", { class: "update-close", title: "بستن موقت" }, "✕");
+  closeX.onclick = () => send({ type: "snoozeUpdate" });
+
+  const updateBtn = h(
+    "button",
+    { class: "primary update-cta", disabled: u.installing },
+    u.installing ? h("span", { class: "mini-spin light" }) : icon("rocket", "ic"),
+    h("span", {}, u.installing ? "در حال دریافت و نصب نسخهٔ جدید…" : `به‌روزرسانی به نسخهٔ ${u.latestVersion}`),
+  );
+  updateBtn.onclick = () => send({ type: "updateNow" });
+
+  const laterBtn = h("button", { class: "update-later", disabled: u.installing }, "یادآوری در نوبت بعد");
+  laterBtn.onclick = () => send({ type: "snoozeUpdate" });
+
+  // Smaller, quiet button so users never feel bothered
+  const dismissBtn = h(
+    "button",
+    { class: "dismiss-update-btn", title: "این نسخه دیگر یادآوری نشود", disabled: u.installing },
+    "دیگر نشان نده",
+  );
+  dismissBtn.onclick = () => send({ type: "dismissUpdate", version: u.latestVersion });
+
+  const noteItems = u.notes
+    ? u.notes
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => h("li", { dir: "auto" }, line))
+    : undefined;
+
+  const card = h(
+    "div",
+    { class: "update-dialog", dir: "rtl", role: "dialog", "aria-labelledby": "update-title" },
+    closeX,
+    h("div", { class: "update-glow", "aria-hidden": "true" }),
+    h("div", { class: "update-mascot-wrap" }, mascotImg("logo", "update-mascot")),
+    h(
+      "div",
+      { class: "update-ver-pill", dir: "ltr" },
+      h("span", { class: "ver-old" }, `v${u.currentVersion}`),
+      h("span", { class: "ver-arrow" }, "→"),
+      h("span", { class: "ver-new" }, `v${u.latestVersion}`),
+    ),
+    h("h3", { class: "update-title", id: "update-title" }, "نسخهٔ جدید هوشی منتشر شد!"),
+    h(
+      "p",
+      { class: "update-desc" },
+      "برای تجربهٔ بالاترین سرعت، جدیدترین مدل‌ها و بهبودهای ایجنت کدنویسی، پیشنهاد می‌کنیم همین حالا هوشی را به‌روزرسانی کنید.",
+    ),
+    noteItems?.length ? h("ul", { class: "update-notes" }, ...noteItems) : undefined,
+    updateBtn,
+    h("div", { class: "update-sub-actions" }, laterBtn, dismissBtn),
+  );
+
+  const backdrop = h("div", { class: "update-backdrop" }, card);
+  backdrop.onclick = (e) => {
+    if (e.target === backdrop && !u.installing) send({ type: "snoozeUpdate" });
+  };
+  return backdrop;
+}
+
+function topBar(s: UiState): HTMLElement {
+  const brandBtn = h(
+    "button",
+    { class: `topbar-brand${s.busy ? " busy" : ""}`, title: "بازگشت به گفتگوی فعلی" },
+    h("span", { class: "topbar-avatar-wrap" }, avatarImg("topbar-avatar"), s.busy ? h("span", { class: "live-ring" }) : undefined),
+    h("span", { class: "topbar-title" }, "هوشی"),
+    s.busy ? h("span", { class: "topbar-live-pill" }, "در حال کار") : undefined,
+  );
+  brandBtn.onclick = () => {
+    if (showUsage || showHistory || showAgents) {
+      showUsage = false;
+      showHistory = false;
+      showAgents = false;
+      render();
+    }
+  };
+
+  const bar = h("div", { class: "topbar", dir: "rtl" }, brandBtn, h("span", { class: "spacer" }));
+  if (s.update && !s.update.showDialog) {
+    const updPill = h(
+      "button",
+      { class: "topbar-update-pill", title: `نسخهٔ ${s.update.latestVersion} آمادهٔ نصب است` },
+      icon("arrowUp", "ic"),
+      h("span", { dir: "ltr" }, `v${s.update.latestVersion}`),
+    );
+    updPill.onclick = () => send({ type: "openUpdateDialog" });
+    bar.append(updPill);
+  }
   bar.append(
+    iconButton(
+      "network",
+      "مرکز ایجنت‌های موازی",
+      () => {
+        showAgents = !showAgents;
+        showUsage = false;
+        showHistory = false;
+        render();
+      },
+      showAgents,
+    ),
     iconButton(
       "chart",
       "مصرف و سقف پلن / کیف پول API",
       () => {
         showUsage = !showUsage;
         showHistory = false;
+        showAgents = false;
         if (showUsage) {
           usage = { ...usage, loading: true };
           send({ type: "loadUsage" });
@@ -511,41 +722,65 @@ function topBar(): HTMLElement {
     ),
     iconButton(
       "history",
-      "گفتگوهای قبلی",
+      "تاریخچهٔ گفتگوها",
       () => {
         showHistory = !showHistory;
         showUsage = false;
+        showAgents = false;
         render();
       },
       showHistory,
     ),
   );
   if (document.body.classList.contains("view")) bar.append(iconButton("external", "باز کردن در تب ویرایشگر", () => send({ type: "openInEditor" })));
-  bar.append(
-    iconButton("newchat", "گفتگوی جدید", () => {
-      showHistory = false;
-      showUsage = false;
-      send({ type: "newChat" });
-    }),
-  );
+
+  const newBtn = h("button", { class: "newchat-btn", title: "گفتگوی جدید" }, icon("plus", "ic"), h("span", {}, "جدید"));
+  newBtn.onclick = () => {
+    showHistory = false;
+    showUsage = false;
+    showAgents = false;
+    send({ type: "newChat" });
+  };
+  bar.append(newBtn);
   return bar;
 }
 
 function historyPanel(s: UiState): HTMLElement {
+  const close = h("button", { class: "back-pill" }, h("span", {}, "بازگشت"), icon("back", "ic"));
+  close.onclick = () => {
+    showHistory = false;
+    render();
+  };
   const items = s.history.map((c) => {
-    const del = h("button", { class: "icon small", title: "حذف" }, "✕");
+    const del = h("button", { class: "icon small history-del", title: "حذف گفتگو" }, "✕");
     del.onclick = (e) => {
       e.stopPropagation();
       send({ type: "deleteConversation", id: c.id });
     };
-    const row = h("div", { class: `history-item${c.id === s.conversationId ? " active" : ""}`, dir: "auto" }, h("span", { class: "title" }, c.title), h("span", { class: "date" }, new Date(c.updatedAt).toLocaleDateString("fa-IR")), del);
+    const row = h(
+      "div",
+      { class: `history-item${c.id === s.conversationId ? " active" : ""}`, dir: "auto" },
+      h("span", { class: "history-ic" }, icon("chat", "ic")),
+      h(
+        "div",
+        { class: "history-body" },
+        h("span", { class: "title" }, c.title),
+        h("span", { class: "date" }, new Date(c.updatedAt).toLocaleDateString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })),
+      ),
+      del,
+    );
     row.onclick = () => {
       showHistory = false;
       send({ type: "loadConversation", id: c.id });
     };
     return row;
   });
-  return h("div", { class: "history", id: "messages" }, h("div", { class: "section-title" }, "گفتگوهای این پروژه"), ...(items.length ? items : [h("p", { class: "hint" }, "هنوز گفتگویی ندارید.")]));
+  return h(
+    "div",
+    { class: "history", id: "messages", dir: "rtl" },
+    h("div", { class: "panel-header" }, h("div", { class: "panel-title" }, icon("history", "ic"), h("span", {}, "گفتگوهای این پروژه")), close),
+    ...(items.length ? items : [h("div", { class: "empty-card" }, h("p", { class: "hint" }, "هنوز گفتگویی در این پروژه ذخیره نشده است."))]),
+  );
 }
 
 const EFFORT_OPTIONS: [Effort, string][] = [
@@ -567,22 +802,66 @@ function untilText(iso: string): string | undefined {
   return [d ? `${fa(d)} روز` : "", hh ? `${fa(hh)} ساعت` : "", d === 0 && mm ? `${fa(mm)} دقیقه` : ""].filter(Boolean).join(" و ");
 }
 
+/** SVG circular radial progress ring for plan limits (CSP-clean, zero inline style attributes). */
+function radialGauge(percent: number, warn: boolean): SVGSVGElement {
+  const NS = "http://www.w3.org/2000/svg";
+  const pct = Math.max(0, Math.min(100, percent));
+  const R = 28;
+  const C = 2 * Math.PI * R;
+  const offset = C * (1 - pct / 100);
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 72 72");
+  svg.setAttribute("class", `radial-gauge${warn ? " warn" : ""}`);
+
+  const track = document.createElementNS(NS, "circle");
+  track.setAttribute("cx", "36");
+  track.setAttribute("cy", "36");
+  track.setAttribute("r", String(R));
+  track.setAttribute("class", "radial-track");
+
+  const arc = document.createElementNS(NS, "circle");
+  arc.setAttribute("cx", "36");
+  arc.setAttribute("cy", "36");
+  arc.setAttribute("r", String(R));
+  arc.setAttribute("stroke-dasharray", C.toFixed(2));
+  arc.setAttribute("stroke-dashoffset", offset.toFixed(2));
+  arc.setAttribute("transform", "rotate(-90 36 36)");
+  arc.setAttribute("class", "radial-arc");
+
+  const txt = document.createElementNS(NS, "text");
+  txt.setAttribute("x", "36");
+  txt.setAttribute("y", "40");
+  txt.setAttribute("text-anchor", "middle");
+  txt.setAttribute("class", "radial-text");
+  txt.textContent = `${fa(pct, pct < 10 && pct > 0 ? 1 : 0)}٪`;
+
+  svg.append(track, arc, txt);
+  return svg;
+}
+
 function usagePanel(): HTMLElement {
   const box = h("div", { class: "usage", id: "messages", dir: "rtl" });
-  const close = h("button", { class: "link" }, "بازگشت به گفتگو");
+  const close = h("button", { class: "back-pill" }, h("span", {}, "بازگشت"), icon("back", "ic"));
   close.onclick = () => {
     showUsage = false;
     render();
   };
-  const refresh = h("button", { class: "link" }, "به‌روزرسانی");
+  const refresh = h("button", { class: "icon", title: "به‌روزرسانی" }, icon("refresh", "ic"));
   refresh.onclick = () => {
     usage = { ...usage, loading: true };
     send({ type: "loadUsage" });
     render();
   };
-  box.append(h("div", { class: "section-title row" }, h("span", {}, state?.mode === "apikey" ? "مصرف و کیف پول API" : "مصرف و سقف پلن"), h("span", { class: "spacer" }), refresh, close));
+  box.append(
+    h(
+      "div",
+      { class: "panel-header" },
+      h("div", { class: "panel-title" }, icon("chart", "ic"), h("span", {}, state?.mode === "apikey" ? "مصرف و کیف پول API" : "داشبورد مصرف و اشتراک")),
+      h("div", { class: "row" }, refresh, close),
+    ),
+  );
   if (usage.loading && !usage.data) {
-    box.append(h("p", { class: "hint" }, "در حال دریافت…"));
+    box.append(h("div", { class: "empty-card" }, h("div", { class: "typing" }, h("span"), h("span"), h("span")), h("p", { class: "hint" }, "در حال دریافت آمار مصرف…")));
     return box;
   }
   if (usage.error) {
@@ -594,88 +873,168 @@ function usagePanel(): HTMLElement {
   const unit = u.unit;
   const sub = u.mode === "account" && !!u.windows;
   if (sub && u.windows) {
-    const up = h("button", { class: "link" }, "ارتقای پلن");
+    const up = h("button", { class: "primary small" }, "ارتقای پلن");
     up.onclick = () => send({ type: "openBilling" });
-    const win = (label: string, w: { usedPercent: number; resetsAt?: string }) => {
+    const winCard = (label: string, w: { usedPercent: number; resetsAt?: string }) => {
       const until = w.usedPercent > 0 && w.resetsAt ? untilText(w.resetsAt) : undefined;
-      return h("div", { class: "window" },
-        h("div", { class: "row" }, h("span", {}, label), h("span", { class: "spacer" }), h("strong", {}, `${fa(w.usedPercent, 1)}٪`)),
-        h("div", { class: "bar", title: `${fa(w.usedPercent, 1)}٪ مصرف‌شده` }, h("div", { class: `bar-fill${w.usedPercent >= 90 ? " low" : ""}`, style: `width:${w.usedPercent.toFixed(1)}%` })),
-        until ? h("div", { class: "hint inline" }, `آزاد شدن ظرفیت: ${until} دیگر`) : undefined,
+      return h(
+        "div",
+        { class: "gauge-card" },
+        radialGauge(w.usedPercent, w.usedPercent >= 85),
+        h(
+          "div",
+          { class: "gauge-info" },
+          h("div", { class: "gauge-label" }, label),
+          h("div", { class: "bar", title: `${fa(w.usedPercent, 1)}٪ مصرف‌شده` }, h("div", { class: `bar-fill${w.usedPercent >= 90 ? " low" : ""}`, style: `width:${Math.min(100, w.usedPercent).toFixed(1)}%` })),
+          h("div", { class: "gauge-sub" }, until ? `شارژ مجدد: ${until}` : "ظرفیت کاملاً آزاد"),
+        ),
       );
     };
     box.append(
-      h("div", { class: "card" },
-        h("div", { class: "row" }, h("strong", {}, `پلن ${u.plan ?? "—"}`), h("span", { class: "spacer" }), up),
-        win("سقف ۵ ساعته", u.windows.fiveHour),
-        win("سقف هفتگی", u.windows.week),
+      h(
+        "div",
+        { class: "card plan-card" },
+        h("div", { class: "row plan-head" }, h("div", { class: "plan-badge" }, icon("sparkle", "ic"), h("strong", {}, `اشتراک ${u.plan ?? "هوشی"}`)), h("span", { class: "spacer" }), up),
+        h("div", { class: "gauges-grid" }, winCard("سقف ۵ ساعته", u.windows.fiveHour), winCard("سقف هفتگی", u.windows.week)),
         u.low ? h("div", { class: "hint inline warn" }, "⚠️ سقف مصرف پلن نزدیک به پر شدن است.") : undefined,
-        h("div", { class: "hint inline" }, "مصرف افزونه و وب‌اپ هوشی از همین سقف‌ها کم می‌شود."),
       ),
     );
   }
   if (u.balance != null) {
-    const charge = h("button", { class: "link" }, "شارژ کیف پول API");
+    const charge = h("button", { class: "primary small" }, "شارژ کیف پول");
     charge.onclick = () => send({ type: "openBilling" });
     box.append(
-      h("div", { class: "card" },
-        h("div", { class: "row" }, h("strong", {}, `موجودی کیف پول API: ${fa(u.balance)} تومان`), h("span", { class: "spacer" }), charge),
-        u.low ? h("div", { class: "hint inline warn" }, "⚠️ موجودی کیف پول API کم است؛ برای ادامهٔ استفاده آن را شارژ کنید.") : undefined,
-        h("div", { class: "hint inline" }, "هزینهٔ هر درخواست با قیمت API به تومان از کیف پول API کم می‌شود."),
+      h(
+        "div",
+        { class: "card wallet-card" },
+        h(
+          "div",
+          { class: "row" },
+          h(
+            "div",
+            { class: "wallet-info" },
+            h("span", { class: "wallet-label" }, "موجودی کیف پول API"),
+            h("strong", { class: "wallet-amount" }, `${fa(u.balance)} تومان`),
+          ),
+          h("span", { class: "spacer" }),
+          charge,
+        ),
+        u.low ? h("div", { class: "hint inline warn" }, "⚠️ موجودی کیف پول کم است؛ برای ادامهٔ استفاده آن را شارژ کنید.") : undefined,
       ),
     );
   }
   box.append(
-    h("div", { class: "stats" },
-      stat("درخواست", fa(u.totals.requests)),
-      stat("توکن ورودی", fa(u.totals.inputTokens)),
-      stat("توکن خروجی", fa(u.totals.outputTokens)),
-      sub ? undefined : stat(`هزینه (${unit})`, fa(u.totals.amount)),
+    h(
+      "div",
+      { class: "stats" },
+      stat("bolt", "درخواست‌ها", fa(u.totals.requests)),
+      stat("arrowDown", "توکن ورودی", fa(u.totals.inputTokens)),
+      stat("arrowUp", "توکن خروجی", fa(u.totals.outputTokens)),
+      sub ? undefined : stat("wallet", `هزینه (${unit})`, fa(u.totals.amount)),
     ),
   );
-  box.append(h("div", { class: "section-title" }, `${fa(u.days)} روز گذشته`), dailyChart(u));
+  box.append(h("div", { class: "card chart-card" }, h("div", { class: "section-title" }, `روند مصرف ${fa(u.days)} روز گذشته`), dailyChart(u)));
   if (u.byModel.length) {
-    const table = h("table", { class: "models-table" }, h("thead", {}, h("tr", {}, h("th", {}, "مدل"), h("th", {}, "درخواست"), h("th", {}, "توکن ورودی/خروجی"), h("th", {}, unit))));
+    const maxAmt = Math.max(1, ...u.byModel.map((x) => x.amount || x.requests));
+    const table = h(
+      "table",
+      { class: "models-table" },
+      h("thead", {}, h("tr", {}, h("th", {}, "مدل"), h("th", {}, "درخواست"), h("th", {}, "توکن (ورودی/خروجی)"), h("th", {}, unit))),
+    );
     const body = h("tbody");
-    for (const m of u.byModel) body.append(h("tr", {}, h("td", { dir: "ltr", class: "model" }, m.model.split("/").pop() ?? m.model), h("td", {}, fa(m.requests)), h("td", {}, `${fa(m.inputTokens)} / ${fa(m.outputTokens)}`), h("td", {}, fa(m.amount))));
+    for (const m of u.byModel) {
+      const ratio = Math.min(100, Math.round(((m.amount || m.requests) / maxAmt) * 100));
+      body.append(
+        h(
+          "tr",
+          {},
+          h(
+            "td",
+            { dir: "ltr", class: "model" },
+            h("div", { class: "model-cell-name" }, m.model.split("/").pop() ?? m.model),
+            h("div", { class: "model-mini-bar" }, h("span", { style: `width:${ratio}%` })),
+          ),
+          h("td", {}, fa(m.requests)),
+          h("td", {}, `${fa(m.inputTokens)} / ${fa(m.outputTokens)}`),
+          h("td", { class: "amt-cell" }, fa(m.amount)),
+        ),
+      );
+    }
     table.append(body);
-    box.append(h("div", { class: "section-title" }, "به تفکیک مدل"), table);
+    box.append(h("div", { class: "card" }, h("div", { class: "section-title" }, "تفکیک مصرف مدل‌ها"), table));
   } else {
     box.append(h("p", { class: "hint" }, "در این بازه مصرفی ثبت نشده است."));
   }
-  if (state?.session) box.append(h("p", { class: "hint" }, state.session));
+  if (state?.session) box.append(h("p", { class: "hint session-foot" }, state.session));
   return box;
 }
 
-function stat(label: string, value: string): HTMLElement {
-  return h("div", { class: "stat" }, h("div", { class: "stat-value" }, value), h("div", { class: "stat-label" }, label));
+function stat(icName: string, label: string, value: string): HTMLElement {
+  return h(
+    "div",
+    { class: "stat" },
+    h("div", { class: "stat-ic" }, icon(icName, "ic")),
+    h("div", { class: "stat-value" }, value),
+    h("div", { class: "stat-label" }, label),
+  );
 }
 
-/** Plain SVG bar chart: one bar per day. */
+/** Gradient SVG bar chart with subtle horizontal gridlines. */
 function dailyChart(u: UiUsage): HTMLElement {
   const NS = "http://www.w3.org/2000/svg";
-  const W = 280, H = 90, pad = 2;
+  const W = 300, H = 96, pad = 2.5;
   const max = Math.max(1, ...u.daily.map((d) => d.amount));
   const bw = W / Math.max(1, u.daily.length);
   const svg = document.createElementNS(NS, "svg");
-  svg.setAttribute("viewBox", `0 0 ${W} ${H + 14}`);
+  svg.setAttribute("viewBox", `0 0 ${W} ${H + 16}`);
   svg.setAttribute("class", "chart");
   svg.setAttribute("role", "img");
   svg.setAttribute("dir", "ltr");
+
+  const defs = document.createElementNS(NS, "defs");
+  const grad = document.createElementNS(NS, "linearGradient");
+  grad.setAttribute("id", "hooshi-bar-grad");
+  grad.setAttribute("x1", "0");
+  grad.setAttribute("y1", "0");
+  grad.setAttribute("x2", "0");
+  grad.setAttribute("y2", "1");
+  const s1 = document.createElementNS(NS, "stop");
+  s1.setAttribute("offset", "0%");
+  s1.setAttribute("stop-color", "#fb7185");
+  const s2 = document.createElementNS(NS, "stop");
+  s2.setAttribute("offset", "100%");
+  s2.setAttribute("stop-color", "#be123c");
+  grad.append(s1, s2);
+  defs.append(grad);
+  svg.append(defs);
+
+  // Subtle horizontal gridlines
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const gl = document.createElementNS(NS, "line");
+    gl.setAttribute("x1", "0");
+    gl.setAttribute("x2", String(W));
+    gl.setAttribute("y1", String(Math.round(H * frac) + 0.5));
+    gl.setAttribute("y2", String(Math.round(H * frac) + 0.5));
+    gl.setAttribute("class", "chart-grid");
+    svg.append(gl);
+  }
+
   u.daily.forEach((d, i) => {
-    const bh = d.amount > 0 ? Math.max(2, (d.amount / max) * H) : 0;
+    const bh = d.amount > 0 ? Math.max(3, (d.amount / max) * (H - 4)) : 0;
     const r = document.createElementNS(NS, "rect");
     r.setAttribute("x", String(i * bw + pad));
     r.setAttribute("y", String(H - bh));
-    r.setAttribute("width", String(Math.max(1, bw - pad * 2)));
+    r.setAttribute("width", String(Math.max(2, bw - pad * 2)));
     r.setAttribute("height", String(bh));
-    r.setAttribute("rx", "1.5");
+    r.setAttribute("rx", "3");
+    r.setAttribute("fill", "url(#hooshi-bar-grad)");
     r.setAttribute("class", "chart-bar");
     const t = document.createElementNS(NS, "title");
     t.textContent = `${new Date(d.date + "T00:00:00Z").toLocaleDateString("fa-IR")}: ${fa(d.amount, 1)} ${u.unit} · ${fa(d.requests)} درخواست`;
     r.append(t);
     svg.append(r);
   });
+
   const base = document.createElementNS(NS, "line");
   base.setAttribute("x1", "0");
   base.setAttribute("x2", String(W));
@@ -683,12 +1042,13 @@ function dailyChart(u: UiUsage): HTMLElement {
   base.setAttribute("y2", String(H + 0.5));
   base.setAttribute("class", "chart-axis");
   svg.append(base);
+
   for (const [i, anchor] of [[0, "start"], [u.daily.length - 1, "end"]] as const) {
     const d = u.daily[i];
     if (!d) continue;
     const label = document.createElementNS(NS, "text");
     label.setAttribute("x", String(anchor === "start" ? 0 : W));
-    label.setAttribute("y", String(H + 12));
+    label.setAttribute("y", String(H + 13));
     label.setAttribute("text-anchor", anchor);
     label.setAttribute("class", "chart-label");
     label.textContent = new Date(d.date + "T00:00:00Z").toLocaleDateString("fa-IR", { month: "short", day: "numeric" });
@@ -696,24 +1056,49 @@ function dailyChart(u: UiUsage): HTMLElement {
   }
   const wrap = h("div", { class: "chart-wrap" });
   wrap.append(svg);
-  wrap.append(h("div", { class: "hint inline" }, `بیشترین مصرف روزانه: ${fa(max)} ${u.unit}`));
+  wrap.append(h("div", { class: "hint inline" }, `اوج مصرف روزانه: ${fa(max)} ${u.unit}`));
   return wrap;
 }
 
-const SUGGESTIONS = ["این پروژه چه کاری انجام می‌دهد؟", "کد انتخاب‌شده را توضیح بده", "برای این فایل تست بنویس", "باگ‌های احتمالی این فایل را پیدا کن"];
+const SUGGESTIONS: { icon: string; title: string; prompt: string }[] = [
+  { icon: "layers", title: "معماری پروژه", prompt: "این پروژه چه کاری انجام می‌دهد؟" },
+  { icon: "code", title: "توضیح هوشمند کد", prompt: "کد انتخاب‌شده را توضیح بده" },
+  { icon: "flask", title: "نوشتن تست واحد", prompt: "برای این فایل تست بنویس" },
+  { icon: "bug", title: "شکار باگ‌ها", prompt: "باگ‌های احتمالی این فایل را پیدا کن" },
+];
 
 function messagesView(s: UiState): HTMLElement {
   const list = h("div", { class: "messages", id: "messages" });
   if (!s.messages.length) {
-    const chips = SUGGESTIONS.map((t) => {
-      const b = h("button", { class: "suggestion" }, t);
-      b.onclick = () => send({ type: "send", text: t });
+    const cards = SUGGESTIONS.map((item) => {
+      const b = h(
+        "button",
+        { class: "suggestion" },
+        h("span", { class: "sug-ic" }, icon(item.icon, "ic")),
+        h(
+          "span",
+          { class: "sug-body" },
+          h("span", { class: "sug-title" }, item.title),
+          h("span", { class: "sug-desc" }, item.prompt),
+        ),
+      );
+      b.onclick = () => send({ type: "send", text: item.prompt });
       return b;
     });
-    list.append(h("div", { class: "empty hero-wrap", dir: "rtl" }, heroStage("sm"), logoMark("small"), h("div", { class: "logo small" }, "هوشی"), h("p", {}, "دربارهٔ کدتان بپرسید. فایل باز یا متن انتخاب‌شده خودکار پیوست می‌شود."), h("div", { class: "suggestions" }, ...chips)));
+    list.append(
+      h(
+        "div",
+        { class: "empty hero-wrap", dir: "rtl" },
+        heroStage("sm"),
+        h("div", { class: "mascot-halo small" }, mascotImg("mascotCode", "small coding-mascot")),
+        h("div", { class: "logo small" }, "چطور کمکتان کنم؟"),
+        h("p", { class: "empty-sub" }, "از هوشی بپرسید یا ویرایش پروژه را به عامل بسپارید؛ فایل باز خودکار پیوست می‌شود."),
+        h("div", { class: "suggestions-grid" }, ...cards),
+      ),
+    );
   }
   s.messages.forEach((m, i) => list.append(messageView(m, i, i === s.messages.length - 1)));
-  if (s.compacting) list.append(h("div", { class: "marker" }, "در حال خلاصه‌سازی گفتگو…"));
+  if (s.compacting) list.append(h("div", { class: "marker compacting-banner" }, h("span", { class: "mini-spin" }), "در حال خلاصه‌سازی هوشمند گفتگو…"));
   list.addEventListener("click", onMessageClick);
   list.addEventListener("scroll", scheduleSticky, { passive: true });
   return h("div", { class: "chat-body" }, h("div", { class: "sticky-prompt", id: "stickyPrompt" }), list);
@@ -788,17 +1173,34 @@ function stickyPromptBody(m: UiMessage, index: number): HTMLElement {
 
 function messageView(m: UiMessage, index: number, last: boolean): HTMLElement {
   if (m.kind === "summary") {
-    const det = h("details", { class: "marker summary" }, h("summary", {}, `🗜 تاریخچه فشرده شد${m.compact ? ` (≈${fa(m.compact.before)} → ≈${fa(m.compact.after)} توکن)` : ""}`), h("div", { class: "markdown", dir: "auto" }));
+    const det = h(
+      "details",
+      { class: "marker summary" },
+      h("summary", {}, icon("layers", "ic"), h("span", {}, `تاریخچه فشرده شد${m.compact ? ` (≈${fa(m.compact.before)} ← ≈${fa(m.compact.after)} توکن)` : ""}`)),
+      h("div", { class: "markdown", dir: "auto" }),
+    );
     (det.querySelector(".markdown") as HTMLElement).innerHTML = renderMarkdown(m.content);
     const el = h("div", { class: "msg summary", "data-index": String(index) });
     el.append(det);
     return el;
   }
-  const el = h("div", { class: `msg ${m.role}`, "data-index": String(index) });
+  const el = h("div", { class: `msg ${m.role}${m.pending ? " is-pending" : ""}`, "data-index": String(index) });
+  if (m.role === "assistant") {
+    const curModel = state?.models.find((x) => x.id === state?.model)?.name ?? state?.model.split("/").pop() ?? "Hooshi";
+    el.append(
+      h(
+        "div",
+        { class: "assistant-head", dir: "rtl" },
+        h("span", { class: `msg-avatar-wrap${m.pending ? " pulsing" : ""}` }, avatarImg("msg-avatar")),
+        h("span", { class: "assistant-name" }, "هوشی"),
+        h("span", { class: "assistant-model", dir: "ltr" }, m.meta ? m.meta.split("·")[0].trim() : curModel),
+      ),
+    );
+  }
   if (m.pictures?.length) el.append(h("div", { class: "msg-pictures" }, ...m.pictures.map((src) => h("img", { class: "msg-picture", src, alt: "", dir: "ltr" }))));
-  if (m.context?.length) el.append(h("div", { class: "msg-context" }, ...m.context.map((c) => h("span", { class: "chip static", dir: "ltr" }, `📎 ${c}`))));
+  if (m.context?.length) el.append(h("div", { class: "msg-context" }, ...m.context.map((c) => h("span", { class: "chip static file-chip", dir: "ltr" }, icon("file", "ic chip-ic"), c))));
   el.append(messageBody(m, last));
-  if (m.queued) el.append(h("div", { class: "meta queued" }, "⏳ پس از پایان مرحلهٔ فعلی ارسال می‌شود"));
+  if (m.queued) el.append(h("div", { class: "meta queued" }, "⏳ در صف ارسال پس از پایان مرحلهٔ فعلی"));
   return el;
 }
 
@@ -808,31 +1210,41 @@ function messageBody(m: UiMessage, last: boolean): HTMLElement {
     body.append(h("div", { class: "text", dir: "auto" }, m.content));
     return body;
   }
-  if (m.notice) body.append(h("div", { class: "notice", dir: "rtl" }, `ℹ️ ${m.notice}`));
+  if (m.notice) body.append(h("div", { class: "notice", dir: "rtl" }, icon("sparkle", "ic"), h("span", {}, m.notice)));
   if (m.reasoning && state?.showReasoning !== false) {
-    const det = h("details", { class: "reasoning", open: m.pending && !m.content ? true : undefined }, h("summary", {}, m.pending && !m.content ? "در حال فکر کردن…" : "روند فکر کردن"), h("div", { class: "text", dir: "auto" }, m.reasoning));
+    const thinkingNow = m.pending && !m.content;
+    const det = h(
+      "details",
+      { class: `reasoning${thinkingNow ? " active" : ""}`, open: thinkingNow ? true : undefined },
+      h("summary", {}, icon("brain", "ic"), h("span", {}, thinkingNow ? "در حال استدلال و تفکر…" : "روند فکر کردن مدل")),
+      h("div", { class: "text", dir: "auto" }, m.reasoning),
+    );
     body.append(det);
   }
-  const content = h("div", { class: "markdown", dir: "auto" });
-  content.innerHTML = renderMarkdown(m.content);
-  body.append(content);
   if (m.steps?.length) body.append(stepsView(m.steps));
-  if (m.pending && !m.content && !m.reasoning) body.append(h("div", { class: "typing" }, h("span"), h("span"), h("span")));
+  if (m.content) {
+    const content = h("div", { class: "markdown", dir: "auto" });
+    content.innerHTML = renderMarkdown(m.content);
+    body.append(content);
+  }
+  if (m.pending && !m.content && !m.reasoning && !m.steps?.length) {
+    body.append(h("div", { class: "typing-pill", dir: "rtl" }, h("div", { class: "typing" }, h("span"), h("span"), h("span")), h("span", { class: "typing-label" }, "در حال آماده‌سازی پاسخ…")));
+  }
   if (m.error) {
-    const err = h("div", { class: "error", dir: "rtl" }, h("span", {}, `⚠️ ${m.error}`));
+    const err = h("div", { class: "error", dir: "rtl" }, icon("alert", "ic err-ic"), h("span", { class: "err-text" }, m.error));
     if (m.errorAction === "update") {
       err.append(h("span", { class: "hint inline" }, "افزونه را از بخش Extensions به‌روزرسانی کنید."));
     } else if (m.errorAction === "billing") {
-      const b = h("button", { class: "link" }, state?.mode === "apikey" ? "شارژ کیف پول API" : "ارتقای پلن");
+      const b = h("button", { class: "link-btn" }, state?.mode === "apikey" ? "شارژ کیف پول API" : "ارتقای پلن");
       b.onclick = () => send({ type: "openBilling" });
       err.append(b);
     } else if (m.errorAction === "signin") {
-      const b = h("button", { class: "link" }, "ورود دوباره");
+      const b = h("button", { class: "link-btn" }, "ورود دوباره");
       b.onclick = () => send({ type: "signIn" });
       err.append(b);
     }
     if (last) {
-      const r = h("button", { class: "link" }, "تلاش دوباره");
+      const r = h("button", { class: "link-btn" }, "تلاش دوباره");
       r.onclick = () => send({ type: "retry" });
       err.append(r);
     }
@@ -844,13 +1256,24 @@ function messageBody(m: UiMessage, last: boolean): HTMLElement {
 
 const TOOL_LABELS: Record<string, string> = {
   list_files: "فهرست فایل‌ها",
-  read_file: "خواندن",
-  search: "جستجو",
-  edit_file: "ویرایش",
-  write_file: "نوشتن فایل",
+  read_file: "خواندن فایل",
+  search: "جستجو در کد",
+  edit_file: "ویرایش فایل",
+  write_file: "ساخت فایل",
   run_command: "اجرای فرمان",
-  get_diagnostics: "خطاها",
-  spawn_agents: "ایجنت‌ها",
+  get_diagnostics: "بررسی خطاها",
+  spawn_agents: "ایجنت‌های موازی",
+};
+
+const TOOL_ICONS: Record<string, string> = {
+  list_files: "folder",
+  read_file: "file",
+  search: "search",
+  edit_file: "edit",
+  write_file: "filePlus",
+  run_command: "terminal",
+  get_diagnostics: "alert",
+  spawn_agents: "network",
 };
 
 /**
@@ -867,7 +1290,8 @@ function agentsPanel(s: UiState): HTMLElement | undefined {
     "button",
     { class: "agents-head", title: agentsCollapsed ? "باز کردن" : "جمع کردن" },
     h("span", { class: "agents-caret" }, agentsCollapsed ? "▸" : "▾"),
-    h("span", {}, `ایجنت‌ها (${fa(s.agents.length)})`),
+    icon("network", "ic"),
+    h("span", {}, `ایجنت‌های فعال (${fa(s.agents.length)})`),
     h("span", { class: "spacer" }),
     running ? h("span", { class: "agents-count run" }, `${fa(running)} در حال کار`) : undefined,
     ok ? h("span", { class: "agents-count ok" }, `${fa(ok)} موفق`) : undefined,
@@ -880,13 +1304,15 @@ function agentsPanel(s: UiState): HTMLElement | undefined {
   const panel = h("div", { class: "agents-panel", dir: "rtl" }, head);
   if (!agentsCollapsed) {
     for (const a of s.agents) {
-      const icon = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "⋯";
+      const iconSym = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "";
       const meta = a.status === "awaiting" ? "منتظر تأیید" : a.status === "running" ? a.last ?? "در حال کار" : a.status === "ok" ? "پایان یافت" : a.last || "خطا";
       panel.append(
-        h("div", { class: `agent ${a.status}` },
-          h("span", { class: "agent-icon" }, icon),
+        h(
+          "div",
+          { class: `agent ${a.status}` },
+          h("span", { class: `agent-icon ${a.status}` }, a.status === "running" ? h("span", { class: "mini-spin" }) : iconSym),
           h("span", { class: "agent-title", dir: "auto" }, a.title),
-          h("span", { class: "agent-meta", dir: "auto" }, [a.steps ? `${fa(a.steps)} فراخوانی` : undefined, meta].filter(Boolean).join(" · ")),
+          h("span", { class: "agent-meta", dir: "auto" }, [a.steps ? `${fa(a.steps)} گام` : undefined, meta].filter(Boolean).join(" · ")),
         ),
       );
       if (a.approval && a.approval.kind !== "edit") panel.append(agentApproval(a.approval));
@@ -899,9 +1325,17 @@ function agentsPanel(s: UiState): HTMLElement | undefined {
 function agentsView(agents: UiSubagent[]): HTMLElement {
   const box = h("div", { class: "agents" });
   for (const a of agents) {
-    const icon = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "⋯";
-    const meta = [a.steps ? `${fa(a.steps)} فراخوانی` : undefined, a.status === "awaiting" ? "منتظر تأیید" : a.last].filter(Boolean).join(" · ");
-    box.append(h("div", { class: `agent ${a.status}` }, h("span", { class: "agent-icon" }, icon), h("span", { class: "agent-title", dir: "auto" }, a.title), meta ? h("span", { class: "agent-meta", dir: "auto" }, meta) : undefined));
+    const iconSym = a.status === "ok" ? "✓" : a.status === "error" ? "✗" : a.status === "awaiting" ? "⏸" : "";
+    const meta = [a.steps ? `${fa(a.steps)} گام` : undefined, a.status === "awaiting" ? "منتظر تأیید" : a.last].filter(Boolean).join(" · ");
+    box.append(
+      h(
+        "div",
+        { class: `agent ${a.status}` },
+        h("span", { class: `agent-icon ${a.status}` }, a.status === "running" ? h("span", { class: "mini-spin" }) : iconSym),
+        h("span", { class: "agent-title", dir: "auto" }, a.title),
+        meta ? h("span", { class: "agent-meta", dir: "auto" }, meta) : undefined,
+      ),
+    );
     // a command/secret approval must be answerable right here, or the agent waits forever
     if (a.approval && a.approval.kind !== "edit") box.append(agentApproval(a.approval));
   }
@@ -909,22 +1343,44 @@ function agentsView(agents: UiSubagent[]): HTMLElement {
 }
 
 function agentApproval(a: NonNullable<UiSubagent["approval"]>): HTMLElement {
-  const label = a.kind === "command" ? "این ایجنت می‌خواهد این فرمان را در ریشهٔ پروژه اجرا کند:" : "این ایجنت می‌خواهد به یک فایل احتمالاً محرمانه دسترسی پیدا کند:";
+  const label = a.kind === "command" ? "این ایجنت می‌خواهد فرمان زیر را در ریشهٔ پروژه اجرا کند:" : "این ایجنت درخواست دسترسی به فایل حساس زیر را دارد:";
   const btn = (text: string, decision: "accept" | "reject", cls: string) => {
     const b = h("button", { class: cls }, text);
     b.onclick = () => send({ type: "approve", id: a.id, decision });
     return b;
   };
-  return h("div", { class: "approval agent-approval", dir: "rtl" }, h("div", {}, label), h("pre", { class: "approval-detail", dir: "ltr" }, a.detail), h("div", { class: "approval-actions" }, btn(a.kind === "command" ? "اجرا" : "اجازه", "accept", "primary small"), btn("رد", "reject", "secondary small")));
+  return h(
+    "div",
+    { class: "approval agent-approval", dir: "rtl" },
+    h("div", { class: "approval-head" }, icon(a.kind === "command" ? "terminal" : "shield", "ic"), h("span", {}, label)),
+    h("pre", { class: "approval-detail", dir: "ltr" }, a.detail),
+    h("div", { class: "approval-actions" }, btn(a.kind === "command" ? "اجرای فرمان" : "اجازهٔ دسترسی", "accept", "primary small"), btn("رد کردن", "reject", "secondary small")),
+  );
 }
 
 function stepsView(steps: UiToolStep[]): HTMLElement {
   const box = h("div", { class: "steps" });
   for (const st of steps) {
-    const icon = st.status === "ok" ? "✓" : st.status === "error" ? "✗" : st.status === "awaiting" ? "⏸" : "⋯";
+    const statusBadge =
+      st.status === "ok"
+        ? h("span", { class: "step-state ok" }, "✓")
+        : st.status === "error"
+          ? h("span", { class: "step-state error" }, "✗")
+          : st.status === "awaiting"
+            ? h("span", { class: "step-state awaiting" }, "منتظر تأیید")
+            : h("span", { class: "step-state running" }, h("span", { class: "mini-spin" }));
     const det = h("details", { class: `step ${st.status}`, open: openSteps.has(st.id) || st.status === "awaiting" ? true : undefined });
     det.addEventListener("toggle", () => ((det as HTMLDetailsElement).open ? openSteps.add(st.id) : openSteps.delete(st.id)));
-    det.append(h("summary", {}, h("span", { class: "step-icon" }, icon), h("span", { class: "step-name" }, TOOL_LABELS[st.name] ?? st.name), h("span", { class: "step-arg", dir: "ltr" }, st.summary)));
+    det.append(
+      h(
+        "summary",
+        {},
+        h("span", { class: "step-tool-ic" }, icon(TOOL_ICONS[st.name] ?? "code", "ic")),
+        h("span", { class: "step-name" }, TOOL_LABELS[st.name] ?? st.name),
+        h("span", { class: "step-arg", dir: "ltr" }, st.summary),
+        statusBadge,
+      ),
+    );
     if (st.agents?.length) det.append(agentsView(st.agents));
     if (st.approval) det.append(approvalView(st));
     if (st.preview) det.append(h("pre", { class: "step-out", dir: "ltr" }, st.preview));
@@ -941,11 +1397,21 @@ function approvalView(st: UiToolStep): HTMLElement {
     return b;
   };
   const text =
-    a.kind === "edit" ? "تغییر پیشنهادی در تب تفاوت (diff) باز شده است. اعمال شود؟" : a.kind === "command" ? "هوشی می‌خواهد این فرمان را در ریشهٔ پروژه اجرا کند:" : "هوشی می‌خواهد به یک فایل احتمالاً محرمانه دسترسی پیدا کند:";
-  const box = h("div", { class: "approval", dir: "rtl" }, h("div", {}, text));
+    a.kind === "edit"
+      ? "تغییر پیشنهادی در تب تفاوت (Diff) باز شد. آیا اعمال شود؟"
+      : a.kind === "command"
+        ? "هوشی می‌خواهد فرمان زیر را در ترمینال پروژه اجرا کند:"
+        : "هوشی درخواست دسترسی به یک فایل احتمالاً محرمانه را دارد:";
+  const icName = a.kind === "edit" ? "edit" : a.kind === "command" ? "terminal" : "shield";
+  const box = h("div", { class: "approval", dir: "rtl" }, h("div", { class: "approval-head" }, icon(icName, "ic"), h("span", {}, text)));
   if (a.kind !== "edit") box.append(h("pre", { class: "approval-detail", dir: "ltr" }, a.detail));
-  const row = h("div", { class: "approval-actions" }, btn(a.kind === "command" ? "اجرا" : a.kind === "edit" ? "پذیرفتن" : "اجازه", "accept", "primary small"), btn("رد", "reject", "secondary small"));
-  if (a.kind === "edit") row.append(btn("پذیرفتن و رفتن به حالت «ویرایش خودکار»", "always", "link"));
+  const row = h(
+    "div",
+    { class: "approval-actions" },
+    btn(a.kind === "command" ? "اجرای فرمان" : a.kind === "edit" ? "پذیرفتن تغییر" : "اجازهٔ دسترسی", "accept", "primary small"),
+    btn("رد کردن", "reject", "secondary small"),
+  );
+  if (a.kind === "edit") row.append(btn("پذیرفتن همیشه (ویرایش خودکار)", "always", "link"));
   box.append(row);
   return box;
 }
@@ -965,8 +1431,13 @@ function onMessageClick(e: MouseEvent): void {
   const act = btn.dataset.act as "copy" | "insert" | "apply" | "newFile";
   if (act === "copy") {
     send({ type: "copy", code: block.code });
-    btn.textContent = "✓";
-    setTimeout(() => (btn.textContent = "کپی"), 1200);
+    btn.classList.add("copied");
+    const labelSpan = btn.querySelector("span");
+    if (labelSpan) labelSpan.textContent = "کپی شد ✓";
+    setTimeout(() => {
+      btn.classList.remove("copied");
+      if (labelSpan) labelSpan.textContent = "کپی";
+    }, 1400);
   } else if (act === "insert") send({ type: "insert", code: block.code });
   else send({ type: act, code: block.code, lang: block.lang });
 }
@@ -1113,6 +1584,8 @@ function inputElement(): HTMLTextAreaElement {
 /** Built once. Only its labels change afterwards — never its nodes, or the caret would leave the textarea. */
 interface Composer {
   wrap: HTMLElement;
+  box: HTMLElement;
+  modelDot: HTMLElement;
   modelName: HTMLElement;
   modelSub: HTMLElement;
   modePill: HTMLElement;
@@ -1126,18 +1599,28 @@ interface Composer {
 }
 let composerUi: Composer | undefined;
 
+function providerColorClass(provider?: string): string {
+  const p = (provider ?? "").toLowerCase();
+  if (p.includes("anthropic")) return "prov-anthropic";
+  if (p.includes("openai")) return "prov-openai";
+  if (p.includes("gemini") || p.includes("google")) return "prov-gemini";
+  if (p.includes("xai") || p.includes("grok")) return "prov-xai";
+  return "prov-default";
+}
+
 function buildComposer(): HTMLElement {
   const ta = inputElement();
-  const plus = h("button", { class: "icon pill-icon", title: "پیوست", "data-menu": "plus" });
+  const plus = h("button", { class: "icon pill-icon", title: "پیوست فایل یا تصویر", "data-menu": "plus" });
   plus.append(icon("plus"));
   plus.onclick = () => toggleMenu("plus");
-  const slash = h("button", { class: "icon pill-icon boxed", title: "دستورات", "data-menu": "slash" });
+  const slash = h("button", { class: "icon pill-icon boxed", title: "دستورات سریع (/)", "data-menu": "slash" });
   slash.append(icon("slash"));
   slash.onclick = () => toggleMenu("slash");
 
+  const modelDot = h("span", { class: "prov-dot" });
   const modelName = h("span", { class: "pill-name" });
   const modelSub = h("span", { class: "pill-sub" });
-  const modelPill = h("button", { class: "pill", title: "انتخاب مدل", "data-menu": "model", dir: "ltr" }, modelName, modelSub);
+  const modelPill = h("button", { class: "pill model-pill", title: "انتخاب مدل هوش مصنوعی", "data-menu": "model", dir: "ltr" }, modelDot, modelName, modelSub);
   modelPill.onclick = () => toggleMenu("model");
 
   const modeLabel = h("span", {});
@@ -1162,8 +1645,9 @@ function buildComposer(): HTMLElement {
   const chipBox = h("div", { class: "chips", id: "chips" });
   const slashBox = h("div", { class: "slash-menu", id: "slash" });
   const menuBox = h("div", { id: "menu" });
-  const wrap = h("div", { class: "composer" }, slashBox, menuBox, h("div", { class: "composer-box" }, chipBox, ta, bar));
-  composerUi = { wrap, modelName, modelSub, modePill, agentsPill, agentsPillCount, modeLabel, action, chipBox, slashBox, menuBox };
+  const box = h("div", { class: "composer-box" }, chipBox, ta, bar);
+  const wrap = h("div", { class: "composer" }, slashBox, menuBox, box);
+  composerUi = { wrap, box, modelDot, modelName, modelSub, modePill, agentsPill, agentsPillCount, modeLabel, action, chipBox, slashBox, menuBox };
   return wrap;
 }
 
@@ -1172,9 +1656,11 @@ function updateComposer(s: UiState): void {
   const c = composerUi;
   if (!c) return;
   const ta = inputElement();
-  ta.placeholder = s.busy ? "در حال کار… (پیام بعدی پس از پایان ارسال می‌شود)" : "از هوشی بپرسید یا بگویید چه کاری انجام دهد…  (/ برای دستورات)";
+  ta.placeholder = s.busy ? "در حال کار… (پیام بعدی در صف می‌ماند و خودکار ارسال می‌شود)" : "از هوشی بپرسید یا بگویید چه کاری انجام دهد…  (/ دستورات · @ فایل)";
+  c.box.classList.toggle("is-busy", s.busy);
 
   const current = s.models.find((m) => m.id === s.model);
+  c.modelDot.className = `prov-dot ${providerColorClass(current?.provider ?? s.model)}`;
   c.modelName.textContent = current?.name ?? s.model.split("/").pop() ?? s.model;
   c.modelSub.textContent = s.showEffort && s.effort !== "auto" ? effortLabel(s.effort) : "";
 
@@ -1202,7 +1688,7 @@ function updateComposer(s: UiState): void {
     : "ایجنت‌ها";
 
   c.action.className = `send${s.busy ? " stop" : ""}`;
-  c.action.title = s.busy ? "توقف" : "ارسال (Enter)";
+  c.action.title = s.busy ? "توقف اجرا" : "ارسال پیام (Enter)";
   const want = s.busy ? "stop" : "up";
   if (c.action.dataset.icon !== want) {
     c.action.dataset.icon = want;
@@ -1212,7 +1698,7 @@ function updateComposer(s: UiState): void {
 }
 
 function agentReason(s: UiState): HTMLElement {
-  const row = h("div", { class: "agent-reason", dir: "rtl" }, h("span", {}, s.agent.reason!));
+  const row = h("div", { class: "agent-reason", dir: "rtl" }, icon("alert", "ic"), h("span", {}, s.agent.reason!));
   if (s.agent.fix) {
     const label = { openFolder: "باز کردن پوشهٔ پروژه", enableAgent: "روشن کردن حالت عامل", pickModel: "تغییر مدل" }[s.agent.fix];
     const fix = h("button", { class: "link-btn" }, label);
@@ -1241,10 +1727,17 @@ function renderMenu(): void {
   pop.querySelector<HTMLElement>(".menu-item.selected")?.scrollIntoView({ block: "nearest" });
 }
 
-function menuItem(opts: { icon?: string; label: string; desc?: string; selected?: boolean; disabled?: boolean; ltr?: boolean; onClick: () => void }): HTMLElement {
+function menuItem(opts: { icon?: string; dotClass?: string; label: string; desc?: string; badges?: string[]; selected?: boolean; disabled?: boolean; ltr?: boolean; onClick: () => void }): HTMLElement {
   const b = h("button", { class: `menu-item${opts.selected ? " selected" : ""}`, disabled: opts.disabled, role: "menuitem" });
   if (opts.icon) b.append(icon(opts.icon, "ic menu-ic"));
-  b.append(h("span", { class: "menu-text" }, h("span", { class: "menu-label", dir: opts.ltr ? "ltr" : "auto" }, opts.label), opts.desc ? h("span", { class: "menu-desc", dir: "auto" }, opts.desc) : undefined));
+  else if (opts.dotClass) b.append(h("span", { class: `prov-dot ${opts.dotClass}` }));
+
+  const labelRow = h("span", { class: "menu-label-row" }, h("span", { class: "menu-label", dir: opts.ltr ? "ltr" : "auto" }, opts.label));
+  if (opts.badges?.length) {
+    const badgeWrap = h("span", { class: "menu-caps" }, ...opts.badges.map((t) => h("span", { class: "cap-tag" }, t)));
+    labelRow.append(badgeWrap);
+  }
+  b.append(h("span", { class: "menu-text" }, labelRow, opts.desc ? h("span", { class: "menu-desc", dir: "auto" }, opts.desc) : undefined));
   if (opts.selected) b.append(icon("check", "ic menu-check"));
   b.onclick = () => {
     if (opts.disabled) return;
@@ -1255,14 +1748,15 @@ function menuItem(opts: { icon?: string; label: string; desc?: string; selected?
 
 function plusMenu(): HTMLElement[] {
   return [
-    menuItem({ icon: "upload", label: "پیوست فایل", desc: "انتخاب فایل از رایانه", onClick: () => (closeMenu(), send({ type: "attachFromDisk" })) }),
-    menuItem({ icon: "file", label: "اشاره به فایل", desc: "جستجو در فایل‌های پروژه (@)", onClick: () => (closeMenu(), send({ type: "attachFile" })) }),
+    h("div", { class: "menu-head" }, icon("plus", "ic"), h("span", {}, "افزودن زمینه به گفتگو")),
+    menuItem({ icon: "upload", label: "پیوست فایل یا تصویر", desc: "انتخاب از رایانه (یا Ctrl+V در کادر پیام)", onClick: () => (closeMenu(), send({ type: "attachFromDisk" })) }),
+    menuItem({ icon: "file", label: "انتخاب فایل از پروژه", desc: "جستجو در فایل‌های فضای کاری (@)", onClick: () => (closeMenu(), send({ type: "attachFile" })) }),
   ];
 }
 
 function slashMenu(): HTMLElement[] {
   return [
-    h("div", { class: "menu-head" }, h("span", {}, "دستورات")),
+    h("div", { class: "menu-head" }, icon("slash", "ic"), h("span", {}, "دستورات سریع")),
     ...SLASH_COMMANDS.map((c) =>
       menuItem({
         label: `/${c.name}`,
@@ -1278,21 +1772,26 @@ function slashMenu(): HTMLElement[] {
 }
 
 function effortRow(s: UiState): HTMLElement {
-  const row = h("div", { class: "effort-row", title: "میزان فکر کردن مدل (reasoning effort)" }, icon("gauge", "ic menu-ic"), h("span", { class: "menu-label" }, "میزان فکر "), h("span", { class: "menu-desc inline" }, `(${effortLabel(s.effort)})`), h("span", { class: "spacer" }));
-  const dots = h("div", { class: "effort-dots", dir: "ltr", role: "radiogroup" });
+  const row = h(
+    "div",
+    { class: "effort-row", title: "میزان فکر کردن مدل‌های استدلالی (reasoning effort)" },
+    icon("brain", "ic menu-ic"),
+    h("span", { class: "menu-label" }, "عمق تفکر"),
+    h("span", { class: "spacer" }),
+  );
+  const seg = h("div", { class: "effort-seg", role: "radiogroup" });
   for (const [v, label] of EFFORT_OPTIONS) {
-    const d = h("button", { class: `dot${v === s.effort ? " on" : ""}`, title: label, role: "radio", "aria-checked": v === s.effort ? "true" : "false" });
-    d.onclick = () => send({ type: "setEffort", effort: v });
-    dots.append(d);
+    const btn = h("button", { class: `effort-btn${v === s.effort ? " on" : ""}`, title: label, role: "radio", "aria-checked": v === s.effort ? "true" : "false" }, label);
+    btn.onclick = () => send({ type: "setEffort", effort: v });
+    seg.append(btn);
   }
-  row.append(dots);
-  return row;
+  return h("div", { class: "effort-block" }, row, seg);
 }
 
 function modelMenu(s: UiState): HTMLElement[] {
-  const out: HTMLElement[] = [h("div", { class: "menu-head" }, h("span", {}, "انتخاب مدل"))];
-  if (s.models.length > 8) {
-    const f = h("input", { class: "menu-filter", placeholder: "جستجوی مدل…", dir: "auto", value: modelFilter }) as HTMLInputElement;
+  const out: HTMLElement[] = [h("div", { class: "menu-head" }, icon("sparkle", "ic"), h("span", {}, "انتخاب مدل هوش مصنوعی"))];
+  if (s.models.length > 6) {
+    const f = h("input", { class: "menu-filter", placeholder: "جستجوی نام مدل یا شرکت…", dir: "auto", value: modelFilter }) as HTMLInputElement;
     f.oninput = () => {
       modelFilter = f.value;
       const list = document.querySelector(".popover .menu-list");
@@ -1319,16 +1818,21 @@ function modelItems(s: UiState): HTMLElement[] {
     if (q && !`${m.name} ${m.id} ${m.providerName}`.toLowerCase().includes(q)) continue;
     if (m.providerName !== group) {
       group = m.providerName;
-      items.push(h("div", { class: "menu-group" }, group));
+      items.push(h("div", { class: "menu-group" }, h("span", { class: `prov-dot ${providerColorClass(m.provider)}` }), group));
     }
-    const ctx = m.contextWindow ? `زمینه ${m.contextWindow >= 1_000_000 ? `${fa(m.contextWindow / 1_000_000, 1)}M` : `${fa(Math.round(m.contextWindow / 1000))}K`}` : undefined;
-    const caps = [m.tools ? "عامل" : "فقط چت", m.reasoning ? "فکر" : undefined].filter(Boolean).join("، ");
-    const desc = [m.allowed ? m.hint : "در دسترس نیست", ctx, caps].filter(Boolean).join(" · ");
+    const badges: string[] = [];
+    if (m.contextWindow) badges.push(m.contextWindow >= 1_000_000 ? `${fa(m.contextWindow / 1_000_000, 1)}M` : `${fa(Math.round(m.contextWindow / 1000))}K`);
+    if (m.tools) badges.push("عامل");
+    if (m.reasoning) badges.push("تفکر");
+
+    const desc = m.allowed ? m.hint : "در پلن فعلی در دسترس نیست";
     items.push(
       menuItem({
         icon: m.allowed ? undefined : "lock",
+        dotClass: m.allowed ? providerColorClass(m.provider) : undefined,
         label: m.name,
         desc,
+        badges,
         ltr: true,
         selected: m.id === s.model,
         disabled: !m.allowed,
@@ -1344,7 +1848,16 @@ function modelItems(s: UiState): HTMLElement[] {
 }
 
 function modeMenu(s: UiState): HTMLElement[] {
-  const out: HTMLElement[] = [h("div", { class: "menu-head" }, h("span", {}, "حالت‌ها"), h("span", { class: "spacer" }), h("span", { class: "kbd-hint", dir: "ltr" }, h("kbd", {}, "⇧"), " + ", h("kbd", {}, "tab")), h("span", { class: "menu-desc inline" }, " برای تغییر"))];
+  const out: HTMLElement[] = [
+    h(
+      "div",
+      { class: "menu-head" },
+      icon("bolt", "ic"),
+      h("span", {}, "حالت کار عامل"),
+      h("span", { class: "spacer" }),
+      h("span", { class: "kbd-hint", dir: "ltr" }, h("kbd", {}, "⇧"), "+", h("kbd", {}, "Tab")),
+    ),
+  ];
   if (!s.agent.enabled && s.agent.reason) out.push(agentReason(s));
   else if (!s.agent.trusted) out.push(h("div", { class: "agent-reason" }, "این فضای کاری غیرمطمئن (Restricted Mode) است؛ هوشی فقط می‌خواند و جستجو می‌کند."));
   for (const m of PERMISSION_MODES) {
@@ -1375,7 +1888,13 @@ function renderSlashMenu(ta: HTMLTextAreaElement): void {
   const box = document.getElementById("slash");
   if (!box) return;
   const items = slashMatches(ta.value).map((c) => {
-    const b = h("button", { class: "slash-item", dir: "ltr" }, h("span", { class: "slash-name" }, `/${c.name}`), c.args ? h("span", { class: "slash-args" }, ` ${c.args}`) : undefined, h("span", { class: "slash-desc", dir: "rtl" }, c.description));
+    const b = h(
+      "button",
+      { class: "slash-item", dir: "ltr" },
+      h("span", { class: "slash-name" }, `/${c.name}`),
+      c.args ? h("span", { class: "slash-args" }, ` ${c.args}`) : undefined,
+      h("span", { class: "slash-desc", dir: "rtl" }, c.description),
+    );
     b.onmousedown = (e) => {
       e.preventDefault();
       ta.value = `/${c.name} `;
@@ -1396,7 +1915,7 @@ function planActions(s: UiState): HTMLElement | undefined {
   run.onclick = () => send({ type: "executePlan", mode: "acceptEdits" });
   const manual = h("button", { class: "secondary small" }, "اجرا با تأیید هر ویرایش");
   manual.onclick = () => send({ type: "executePlan", mode: "manual" });
-  return h("div", { class: "plan-actions", dir: "rtl" }, h("span", {}, "طرح آماده است."), h("span", { class: "spacer" }), manual, run);
+  return h("div", { class: "plan-actions", dir: "rtl" }, icon("plan", "ic"), h("span", {}, "طرح آمادهٔ اجراست"), h("span", { class: "spacer" }), manual, run);
 }
 
 function renderChips(): void {
@@ -1405,13 +1924,18 @@ function renderChips(): void {
   const s = state;
   const items: HTMLElement[] = [];
   if (s.editorLabel) {
-    const chip = h("button", { class: `chip${s.includeEditor ? " on" : ""}`, dir: "ltr", title: s.includeEditor ? "پیوست می‌شود — کلیک برای حذف" : "پیوست نمی‌شود — کلیک برای افزودن" }, `${s.includeEditor ? "👁" : "⊘"} ${s.editorLabel}`);
+    const chip = h(
+      "button",
+      { class: `chip${s.includeEditor ? " on" : ""}`, dir: "ltr", title: s.includeEditor ? "فایل باز پیوست می‌شود — کلیک برای غیرفعال کردن" : "پیوست نمی‌شود — کلیک برای فعال کردن" },
+      icon("code", "ic chip-ic"),
+      h("span", {}, s.editorLabel),
+    );
     chip.onclick = () => send({ type: "toggleEditor" });
     items.push(chip);
   }
   s.attachments.forEach((a, i) => {
-    const chip = h("span", { class: "chip on", dir: "ltr", title: a.path }, `📎 ${a.label} `);
-    const x = h("button", { class: "chip-x", title: "حذف" }, "✕");
+    const chip = h("span", { class: "chip on", dir: "ltr", title: a.path }, icon("file", "ic chip-ic"), h("span", {}, a.label));
+    const x = h("button", { class: "chip-x", title: "حذف پیوست" }, "✕");
     x.onclick = () => send({ type: "removeAttachment", index: i });
     chip.append(x);
     items.push(chip);
@@ -1425,27 +1949,34 @@ function footer(s: UiState): HTMLElement {
   const pct = Math.min(100, Math.round((s.context.used / Math.max(1, s.context.window)) * 100));
   const meter = h(
     "span",
-    { class: `meter ${s.context.level}`, title: `زمینهٔ ارسالی ≈ ${fa(s.context.used)} از ${fa(s.context.window)} توکنِ قابل‌استفاده (پنجره منهای جای پاسخ مدل)${s.context.level !== "ok" ? " — گفتگو دارد پر می‌شود؛ خودکار فشرده می‌شود یا /compact را بزنید" : ""}` },
+    {
+      class: `meter ${s.context.level}`,
+      title: `زمینهٔ ارسالی ≈ ${fa(s.context.used)} از ${fa(s.context.window)} توکنِ قابل‌استفاده${s.context.level !== "ok" ? " — نزدیک به سقف؛ خودکار فشرده می‌شود یا فشرده‌سازی را بزنید" : ""}`,
+    },
     h("span", { class: "meter-bar" }, h("span", { class: "meter-fill", style: `width:${pct}%` })),
-    ` ${fa(pct)}٪`,
+    h("span", { class: "meter-pct" }, `${fa(pct)}٪`),
   );
-  const compact = h("button", { class: "link", title: "خلاصه کردن تاریخچه برای آزاد کردن زمینه (/compact)", disabled: s.busy || s.compacting || s.messages.length < 5 }, "فشرده‌سازی");
+  const compact = h(
+    "button",
+    { class: "link compact-btn", title: "خلاصه کردن تاریخچه برای آزاد کردن زمینه (/compact)", disabled: s.busy || s.compacting || s.messages.length < 5 },
+    "فشرده‌سازی",
+  );
   compact.onclick = () => send({ type: "compact" });
   const acc = h(
     "button",
-    { class: s.lowBalance ? "link warn" : "link", title: `${s.accountDetail ?? ""}\nکلیک: ${s.mode === "apikey" ? "شارژ کیف پول API" : "پلن‌ها و ارتقا"}` },
-    s.account ? `${s.lowBalance ? "⚠️ " : ""}${s.mode === "apikey" ? "کیف API" : "پلن"}: ${s.account}` : "",
+    { class: `footer-acc${s.lowBalance ? " warn" : ""}`, title: `${s.accountDetail ?? ""}\nکلیک: ${s.mode === "apikey" ? "شارژ کیف پول API" : "مدیریت اشتراک"}` },
+    s.account ? `${s.lowBalance ? "⚠️ " : ""}${s.account}` : "",
   );
   acc.onclick = () => send({ type: "openBilling" });
   return h(
     "div",
     { class: "footer", dir: "rtl" },
-    h("span", {}, s.mode === "apikey" ? "🔑 کلید API" : `👤 ${s.userName ?? "حساب هوشی"}`),
+    h("span", { class: "footer-user" }, icon(s.mode === "apikey" ? "key" : "user", "ic foot-ic"), h("span", {}, s.mode === "apikey" ? "کلید API" : (s.userName ?? "حساب هوشی"))),
     meter,
     compact,
     h("span", { class: "spacer" }),
     s.session ? h("span", { class: "session" }, s.session) : undefined,
-    acc,
+    s.account ? acc : undefined,
   );
 }
 
@@ -1455,6 +1986,7 @@ function runSlash(name: string, arg: string): void {
   if (name === "usage") {
     showUsage = true;
     showHistory = false;
+    showAgents = false;
     usage = { ...usage, loading: true };
     render();
   }

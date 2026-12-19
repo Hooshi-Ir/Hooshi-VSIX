@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { ChatMessage, ChatResult, Delta, HooshiError, ToolCall, ToolDefinition } from "./api";
+import { ChatMessage, ChatResult, Delta, HooshiError, ToolCall, ToolDefinition, VERSION } from "./api";
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
 import {
@@ -26,14 +26,17 @@ import { imageDataUrl, splitLegacyImages } from "./images";
 import { ModelStore, PROVIDER_NAMES, showHooshiError } from "./models";
 import { WorkspaceRoot } from "./pathGuard";
 import { agentSystemPrompt, codeBlockFor, fence, relPath, subagentSystemPrompt, systemPrompt } from "./prompts";
-import { FromWebview, PERMISSION_MODES, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep } from "./protocol";
+import { FromWebview, PERMISSION_MODES, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep, UiUpdateInfo } from "./protocol";
 import { parseArgs } from "./toolCalls";
+import { checkLatestRelease, isTrustedDownloadUrl, ReleaseCandidate } from "./updater";
 import { AgentResult, AgentSpec, ApprovalRequest, EditReview, isWriteTool, runTool, summarizeArgs, ToolHost, toolDefinitions } from "./tools";
 
 const STORE_KEY = "hooshi.conversations";
 const CURRENT_KEY = "hooshi.currentConversation";
 const EFFORT_KEY = "hooshi.effort";
 const MODE_KEY = "hooshi.permissionMode";
+const DISMISSED_UPDATE_KEY = "hooshi.dismissedUpdateVersion";
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_CONVERSATIONS = 30;
 const MAX_ATTACH_BYTES = 200_000;
 const MAX_STORED_API_CONTENT = 120_000;
@@ -161,6 +164,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   private readonly disposables: vscode.Disposable[] = [];
   private editorTimer?: NodeJS.Timeout;
   private stateTimer?: NodeJS.Timeout;
+  private updateTimer?: NodeJS.Timeout;
+  private updateStartupTimer?: NodeJS.Timeout;
+  private availableUpdate?: ReleaseCandidate;
+  private updateSnoozed = false;
+  private updateInstalling = false;
+  private updateNotifiedInHost = false;
+  private updateChecking?: Promise<void>;
+  private readonly updateEmitter = new vscode.EventEmitter<void>();
+  readonly onDidChangeUpdate = this.updateEmitter.event;
   /** pending approvals of tool steps, by step id */
   private readonly approvals = new Map<string, { kind: "edit" | "command" | "secret"; settle: (d: "accept" | "reject" | "always") => void }>();
   private session = { cost: 0, currency: "", requests: 0 };
@@ -176,7 +188,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const id = ctx.workspaceState.get<string>(CURRENT_KEY);
     this.conversation = this.conversations().find((c) => c.id === id) ?? this.blank();
     this.lastEditor = vscode.window.activeTextEditor;
+    this.updateStartupTimer = setTimeout(() => void this.checkForUpdates(false), 3500);
+    this.updateTimer = setInterval(() => void this.checkForUpdates(false), UPDATE_CHECK_INTERVAL_MS);
     this.disposables.push(
+      this.updateEmitter,
       vscode.window.onDidChangeActiveTextEditor((e) => {
         if (e && e.document.uri.scheme !== "hooshi-proposed") this.lastEditor = e;
         this.postEditor();
@@ -237,7 +252,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const nonce = crypto.randomBytes(16).toString("base64");
     const js = webview.asWebviewUri(vscode.Uri.joinPath(media, "webview.js"));
     const css = webview.asWebviewUri(vscode.Uri.joinPath(media, "webview.css"));
-    const logo = webview.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, "media", "logo.webp"));
+    const mediaDir = vscode.Uri.joinPath(this.ctx.extensionUri, "media");
+    const logo = webview.asWebviewUri(vscode.Uri.joinPath(mediaDir, "logo.webp"));
+    const mascotCode = webview.asWebviewUri(vscode.Uri.joinPath(mediaDir, "mascot-code.webp"));
+    const mascotAgent = webview.asWebviewUri(vscode.Uri.joinPath(mediaDir, "mascot-agent.webp"));
+    const avatar = webview.asWebviewUri(vscode.Uri.joinPath(mediaDir, "avatar.webp"));
     const csp = [
       "default-src 'none'",
       `style-src ${webview.cspSource}`,
@@ -254,7 +273,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 <link rel="stylesheet" href="${css}">
 <title>هوشی</title>
 </head>
-<body class="${kind}" data-logo="${logo}">
+<body class="${kind}" data-logo="${logo}" data-mascot-code="${mascotCode}" data-mascot-agent="${mascotAgent}" data-avatar="${avatar}">
 <div id="app"></div>
 <script nonce="${nonce}" src="${js}"></script>
 </body>
@@ -325,6 +344,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       tasks: [...this.runs.values()]
         .filter((r) => r.conversation.id !== this.conversation.id)
         .map((r) => ({ conversationId: r.conversation.id, title: r.conversation.title, startedAt: r.startedAt, steps: r.steps, waiting: r.waiting })),
+      update: this.uiUpdateInfo(),
     };
   }
 
@@ -552,6 +572,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         return this.loadUsage(m.days);
       case "openInEditor":
         return this.openInEditor();
+      case "updateNow":
+        return this.installUpdate();
+      case "snoozeUpdate":
+        this.updateSnoozed = true;
+        return this.pushState();
+      case "dismissUpdate":
+        await this.dismissUpdateVersion(m.version);
+        return;
+      case "openUpdateDialog":
+        this.updateSnoozed = false;
+        return this.pushState();
     }
   }
 
@@ -1597,10 +1628,182 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     await this.ctx.workspaceState.update(CURRENT_KEY, slim.id);
   }
 
+  // ------------------------------------------------------------------ auto-update detection
+
+  get hasPendingUpdate(): ReleaseCandidate | undefined {
+    const u = this.availableUpdate;
+    if (!u) return undefined;
+    if (this.ctx.globalState.get<string>(DISMISSED_UPDATE_KEY) === u.version) return undefined;
+    return u;
+  }
+
+  private uiUpdateInfo(): UiUpdateInfo | undefined {
+    const u = this.hasPendingUpdate;
+    if (!u) return undefined;
+    return {
+      currentVersion: VERSION,
+      latestVersion: u.version,
+      notes: u.notes,
+      releaseUrl: u.releaseUrl,
+      downloadUrl: u.downloadUrl,
+      showDialog: !this.updateSnoozed,
+      installing: this.updateInstalling,
+    };
+  }
+
+  private async dismissUpdateVersion(version: string): Promise<void> {
+    await this.ctx.globalState.update(DISMISSED_UPDATE_KEY, version);
+    this.updateSnoozed = false;
+    this.updateEmitter.fire();
+    await this.pushState();
+  }
+
+  /** Background or manual check against Hooshi API, Open VSX and GitHub Releases. */
+  async checkForUpdates(interactive = false): Promise<void> {
+    if (this.updateChecking && !interactive) return this.updateChecking;
+    const run = async () => {
+      try {
+        const latest = await checkLatestRelease({
+          currentVersion: VERSION,
+          apiBaseUrl: config.apiBaseUrl(),
+          siteUrl: config.siteUrl(),
+        });
+        if (!latest) {
+          if (interactive) {
+            void vscode.window.showInformationMessage(`شما از آخرین نسخهٔ افزونهٔ هوشی (${VERSION}) استفاده می‌کنید.`);
+          }
+          return;
+        }
+        this.availableUpdate = latest;
+        if (interactive) {
+          await this.ctx.globalState.update(DISMISSED_UPDATE_KEY, undefined);
+          this.updateSnoozed = false;
+          await this.reveal();
+          this.updateEmitter.fire();
+          await this.pushState();
+          return;
+        }
+        if (this.ctx.globalState.get<string>(DISMISSED_UPDATE_KEY) === latest.version) return;
+        this.updateEmitter.fire();
+        await this.pushState();
+
+        // If the Hooshi webview is closed/hidden on startup, show a gentle one-time prompt so the user still discovers the update.
+        if (!this.readyHosts().length && !this.updateNotifiedInHost) {
+          this.updateNotifiedInHost = true;
+          const actUpdate = `به‌روزرسانی به ${latest.version}`;
+          const actView = "مشاهدهٔ تغییرات";
+          const actDismiss = "دیگر نشان نده";
+          const pick = await vscode.window.showInformationMessage(
+            `نسخهٔ جدید افزونهٔ هوشی (${latest.version}) با امکانات و بهبودهای تازه منتشر شد!`,
+            actUpdate,
+            actView,
+            actDismiss,
+          );
+          if (pick === actUpdate) await this.installUpdate();
+          else if (pick === actView) {
+            this.updateSnoozed = false;
+            await this.reveal();
+            await this.pushState();
+          } else if (pick === actDismiss) {
+            await this.dismissUpdateVersion(latest.version);
+          }
+        }
+      } catch (e) {
+        this.log.appendLine(`[updater] check failed: ${(e as Error).message}`);
+        if (interactive) {
+          void vscode.window.showWarningMessage("بررسی نسخهٔ جدید ممکن نشد؛ اتصال اینترنت را بررسی کنید.");
+        }
+      }
+    };
+    this.updateChecking = run().finally(() => (this.updateChecking = undefined));
+    return this.updateChecking;
+  }
+
+  /** Download and install the update automatically, falling back to the release page if blocked. */
+  async installUpdate(): Promise<void> {
+    const u = this.availableUpdate;
+    if (!u || this.updateInstalling) return;
+    this.updateInstalling = true;
+    await this.pushState();
+
+    let installed = false;
+    try {
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `در حال دریافت و نصب هوشی نسخهٔ ${u.version}…`, cancellable: false },
+        async () => {
+          // 1. Direct trusted .vsix download (works in both VS Code and Open VSX forks)
+          if (u.downloadUrl && isTrustedDownloadUrl(u.downloadUrl, config.apiBaseUrl(), config.siteUrl())) {
+            try {
+              const res = await fetch(u.downloadUrl, {
+                headers: { "User-Agent": `hooshi-vscode/${VERSION}` },
+                signal: AbortSignal.timeout(60_000),
+              });
+              if (res.ok) {
+                const buf = Buffer.from(await res.arrayBuffer());
+                // Every valid .vsix is a ZIP archive starting with PK\x03\x04
+                if (buf.length > 1024 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
+                  const tmpVsix = path.join(os.tmpdir(), `hooshi-ai-${u.version.replace(/[^0-9A-Za-z._-]/g, "")}.vsix`);
+                  fs.writeFileSync(tmpVsix, buf);
+                  try {
+                    await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(tmpVsix));
+                    installed = true;
+                  } finally {
+                    try { fs.unlinkSync(tmpVsix); } catch { /* ignore */ }
+                  }
+                }
+              }
+            } catch (err) {
+              this.log.appendLine(`[updater] direct VSIX install failed, trying gallery install: ${(err as Error).message}`);
+            }
+          }
+          // 2. Built-in extension gallery install (Cursor, Windsurf, Antigravity, VSCodium)
+          if (!installed) {
+            try {
+              await vscode.commands.executeCommand("workbench.extensions.installExtension", "hooshi.hooshi-ai");
+              installed = true;
+            } catch (err) {
+              this.log.appendLine(`[updater] gallery install failed: ${(err as Error).message}`);
+            }
+          }
+        },
+      );
+    } finally {
+      this.updateInstalling = false;
+    }
+
+    if (installed) {
+      this.availableUpdate = undefined;
+      this.updateSnoozed = false;
+      this.updateEmitter.fire();
+      await this.pushState();
+      const reload = "بازخوانی پنجره";
+      const pick = await vscode.window.showInformationMessage(
+        `هوشی با موفقیت به نسخهٔ ${u.version} به‌روزرسانی شد! برای فعال شدن نسخهٔ جدید، پنجره را بازخوانی کنید.`,
+        reload,
+      );
+      if (pick === reload) {
+        await vscode.commands.executeCommand("workbench.action.reloadWindow");
+      }
+      return;
+    }
+
+    await this.pushState();
+    const openPage = "باز کردن صفحهٔ دانلود";
+    const pick = await vscode.window.showInformationMessage(
+      `نصب خودکار در این ویرایشگر نیاز به دانلود دستی فایل VSIX نسخهٔ ${u.version} دارد.`,
+      openPage,
+    );
+    if (pick === openPage) {
+      void vscode.env.openExternal(vscode.Uri.parse(u.releaseUrl));
+    }
+  }
+
   dispose(): void {
     this.abort?.abort();
     clearTimeout(this.editorTimer);
     clearTimeout(this.stateTimer);
+    clearTimeout(this.updateStartupTimer);
+    if (this.updateTimer) clearInterval(this.updateTimer);
     this.panel?.dispose();
     this.disposables.forEach((d) => d.dispose());
   }

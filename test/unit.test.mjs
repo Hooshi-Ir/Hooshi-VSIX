@@ -691,3 +691,69 @@ test("chat stream: reset during tool arguments retries without executing a fragm
   assert.deepEqual(result.toolCalls, []);
   assert.equal(n, 2);
 });
+
+// ------------------------------------------------------------------ v1.0.0 auto-updater
+
+const {
+  compareSemver,
+  isStableSemver,
+  isTrustedDownloadUrl,
+  checkLatestRelease,
+  resolveNewestRelease,
+  parseGitHubReleasePayload,
+  parseOpenVsxPayload,
+} = require("../out-test/updater.js");
+
+test("updater: SemVer comparison and pre-release filtering", () => {
+  assert.equal(compareSemver("1.0.0", "0.6.1"), 1);
+  assert.equal(compareSemver("v1.2.0", "1.1.9"), 1);
+  assert.equal(compareSemver("1.0.0", "v1.0.0"), 0);
+  assert.equal(compareSemver("1.0.0", "1.0.0-rc.1"), 1);
+  assert.equal(isStableSemver("1.0.0"), true);
+  assert.equal(isStableSemver("1.1.0-beta.1"), false);
+});
+
+test("updater: trusted VSIX download URL allowlist", () => {
+  assert.equal(isTrustedDownloadUrl("https://open-vsx.org/api/hooshi/hooshi-ai/1.1.0/file/hooshi.hooshi-ai-1.1.0.vsix"), true);
+  assert.equal(isTrustedDownloadUrl("https://github.com/Hooshi-Ir/Hooshi-VSIX/releases/download/v1.1.0/hooshi-ai-1.1.0.vsix"), true);
+  assert.equal(isTrustedDownloadUrl("https://api.hooshi.ai/downloads/hooshi-ai-1.1.0.vsix"), true);
+  assert.equal(isTrustedDownloadUrl("http://open-vsx.org/api/hooshi/hooshi-ai/1.1.0/file/hooshi.vsix"), false, "reject plain HTTP");
+  assert.equal(isTrustedDownloadUrl("https://evil.example.com/hooshi-ai-1.1.0.vsix"), false, "reject foreign domain");
+  assert.equal(isTrustedDownloadUrl("https://github.com/other-org/repo/releases/download/v1.1.0/hooshi.vsix"), false, "reject foreign repo");
+});
+
+test("updater: merges newest release across Hooshi API, Open VSX and GitHub even if some fail", async () => {
+  const ovsx = parseOpenVsxPayload({
+    version: "1.2.0",
+    files: { download: "https://open-vsx.org/api/hooshi/hooshi-ai/1.2.0/file/hooshi.hooshi-ai-1.2.0.vsix" },
+  });
+  const gh = parseGitHubReleasePayload({
+    tag_name: "v1.2.0",
+    html_url: "https://github.com/Hooshi-Ir/Hooshi-VSIX/releases/tag/v1.2.0",
+    body: "## تغییرات\n- **سرعت بیشتر** در ایجنت‌ها\n- بهبود نمودار مصرف",
+    assets: [],
+  });
+  const merged = resolveNewestRelease("1.0.0", [ovsx, gh]);
+  assert.equal(merged.version, "1.2.0");
+  assert.ok(merged.downloadUrl.includes("open-vsx.org"));
+  assert.ok(merged.notes.includes("سرعت بیشتر"));
+
+  // Simulated domestic network where GitHub & Open VSX fail, but Hooshi API succeeds
+  const latest = await checkLatestRelease({
+    currentVersion: "1.0.0",
+    apiBaseUrl: "https://api.hooshi.ai",
+    siteUrl: "https://hooshi.ai",
+    fetchImpl: async (url) => {
+      if (String(url).includes("api.hooshi.ai/api/ide/version")) {
+        return new Response(JSON.stringify({ version: "1.1.0", notes: "- ویژگی جدید" }), { status: 200 });
+      }
+      throw new TypeError("fetch failed");
+    },
+  });
+  assert.equal(latest.version, "1.1.0");
+  assert.equal(latest.notes, "ویژگی جدید");
+
+  // Up-to-date user receives undefined (no dialog)
+  const none = resolveNewestRelease("1.2.0", [ovsx, gh]);
+  assert.equal(none, undefined);
+});

@@ -15,7 +15,7 @@ export function activate(ctx: vscode.ExtensionContext): void {
   const models = new ModelStore(ctx, auth);
   const diff = new DiffManager();
   const chat = new ChatViewProvider(ctx, auth, models, diff, log);
-  ctx.subscriptions.push(log, auth, models, diff, chat, new StatusBar(auth, models));
+  ctx.subscriptions.push(log, auth, models, diff, chat, new StatusBar(auth, models, chat));
 
   ctx.subscriptions.push(
     vscode.window.registerWebviewViewProvider(ChatViewProvider.viewId, chat, { webviewOptions: { retainContextWhenHidden: true } }),
@@ -23,6 +23,7 @@ export function activate(ctx: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("hooshi.openInEditor", () => chat.openInEditor()),
     vscode.commands.registerCommand("hooshi.showUsage", () => chat.showUsage()),
     vscode.commands.registerCommand("hooshi.compact", () => chat.compactFromCommand()),
+    vscode.commands.registerCommand("hooshi.checkForUpdates", () => chat.checkForUpdates(true)),
     vscode.languages.registerInlineCompletionItemProvider({ pattern: "**" }, new InlineProvider(auth, log)),
     auth.onDidChange(() => void models.refresh()),
 
