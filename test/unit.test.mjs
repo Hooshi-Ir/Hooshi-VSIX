@@ -757,3 +757,83 @@ test("updater: merges newest release across Hooshi API, Open VSX and GitHub even
   const none = resolveNewestRelease("1.2.0", [ovsx, gh]);
   assert.equal(none, undefined);
 });
+
+// ------------------------------------------------------------------ v1.0.1 context & compaction regressions
+
+test("auto-compact threshold: 200K Claude models compact before usable budget even when compactAt is 250K", () => {
+  const budget200k = ctxm.contextBudget(200_000, 32_000, 250_000);
+  const threshold200k = ctxm.autoCompactThreshold(200_000, 32_000, 250_000);
+  assert.equal(budget200k, 148_000);
+  assert.equal(threshold200k, 118_400);
+  assert.ok(threshold200k < budget200k, "must compact before buildMessages starts dropping turns");
+
+  // 1M model still respects the 250K compactAt ceiling (80% of 250K = 200K)
+  assert.equal(ctxm.autoCompactThreshold(1_000_000, 32_000, 250_000), 200_000);
+});
+
+test("compactionSplit: never splits after the latest user prompt when prior turns exist", () => {
+  const items = [
+    { role: "user" },
+    ...Array.from({ length: 15 }, () => ({ role: "assistant" })),
+    { role: "user" }, // index 16: «کامیت و پوش کردی ؟»
+    ...Array.from({ length: 8 }, () => ({ role: "assistant" })),
+  ];
+  assert.equal(ctxm.compactionSplit(items, 4), 16, "keeps the active user prompt and its tool rounds intact");
+  assert.equal(ctxm.compactionSplit(items, 2), 16, "even emergency keep=2 never swallows the active user prompt");
+});
+
+test("buildMessages & trimStoredApiContent: active user prompt is NEVER dropped or truncated away", () => {
+  const { ChatViewProvider, trimStoredApiContent } = require("../out-test/chatView.js");
+
+  // 1. Oversized <context> block keeps the trailing user question intact when stored
+  const bigPrompt = `<context>\n${"x".repeat(180_000)}\n</context>\n\nکامیت و پوش کردی ؟`;
+  const trimmed = trimStoredApiContent(bigPrompt, 120_000);
+  assert.ok(trimmed.length <= 120_000);
+  assert.ok(trimmed.endsWith("\n</context>\n\nکامیت و پوش کردی ؟"), "user prompt at end must survive truncation");
+
+  // 2. Multi-round agent turn exceeding 200K budget keeps leading summary + active user prompt + newest tool steps
+  const view = Object.create(ChatViewProvider.prototype);
+  Object.assign(view, {
+    ctx: { globalState: { get: () => "manual" } },
+    models: { currentInfo: () => ({ contextWindow: 200_000, maxOutput: 32_000, capabilities: ["tools"] }) },
+    roots: () => [{ name: "hooshi", fsPath: "/tmp/hooshi" }],
+    imagesFor: () => ({}),
+  });
+
+  const makeToolRound = (idx, chars) => ({
+    role: "assistant",
+    content: "",
+    toolCalls: [{ id: `c_${idx}`, type: "function", function: { name: "read_file", arguments: `{"path":"f${idx}.php"}` } }],
+    toolResults: { [`c_${idx}`]: "A".repeat(chars) },
+  });
+
+  const conv = {
+    id: "conv1",
+    title: "test",
+    createdAt: 0,
+    updatedAt: 0,
+    messages: [
+      { role: "user", kind: "summary", content: "خلاصهٔ قبلی: ستون limit_media_month_usd اضافه شد." },
+      { role: "user", content: "تست‌ها را اجرا کن" },
+      ...Array.from({ length: 12 }, (_, i) => makeToolRound(i, 35_000)),
+      { role: "user", content: "کامیت و پوش کردی ؟", apiContent: `<context>\n${"C".repeat(20_000)}\n</context>\n\nکامیت و پوش کردی ؟` },
+      ...Array.from({ length: 14 }, (_, i) => makeToolRound(100 + i, 45_000)),
+    ],
+  };
+
+  const dropped = { count: 0 };
+  const outgoing = view.buildMessages(true, conv, dropped);
+  assert.equal(outgoing[0].role, "system");
+  assert.equal(outgoing[1].role, "user", "first non-system message must always be user, never a bare assistant tool step");
+  assert.ok(outgoing[1].content.includes("کامیت و پوش کردی ؟"), "active user question must always reach the model");
+  assert.ok(outgoing[1].content.includes("خلاصهٔ قبلی"), "leading summary should stay pinned alongside the active turn");
+  // Every tool message must immediately follow an assistant message declaring that tool_call_id
+  for (let i = 1; i < outgoing.length; i++) {
+    if (outgoing[i].role === "tool") {
+      let j = i - 1;
+      while (j > 0 && outgoing[j].role === "tool") j--;
+      assert.equal(outgoing[j].role, "assistant");
+      assert.ok(outgoing[j].tool_calls?.some((tc) => tc.id === outgoing[i].tool_call_id));
+    }
+  }
+});

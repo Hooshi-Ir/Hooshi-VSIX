@@ -50,11 +50,26 @@ export interface CompactionItem {
 /**
  * Index where the verbatim tail starts: everything before it is summarized.
  * Keeps the last `keep` messages, moving the boundary back (at most `slack` steps) to a user message when possible.
+ * Never splits *after* the latest real user prompt when there are prior turns to summarize — otherwise an agent
+ * turn with many tool rounds would swallow the user's active question into the background summary.
  * Returns 0 when there is nothing worth compacting.
  */
 export function compactionSplit(items: CompactionItem[], keep = 4, slack = 4): number {
   let start = items.length - keep;
   if (start <= 0) return 0;
+
+  let lastUser = -1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].role === "user" && !items[i].skip) {
+      lastUser = i;
+      break;
+    }
+  }
+  const hasPriorTurns = lastUser > 1 || (lastUser === 1 && items[0].role !== "summary");
+  if (hasPriorTurns && start > lastUser) {
+    start = lastUser;
+  }
+
   for (let i = start; i >= Math.max(1, start - slack); i--) {
     if (items[i].role === "user" && !items[i].skip) return i;
   }
@@ -73,6 +88,15 @@ export function contextBudget(window: number, maxOutput: number, limit = 0): num
   // a model with a 1M window is not worth filling to the brim: past this cap the answer gets slower and
   // pricier without getting better, so the user can set a smaller budget (0 = use the whole window)
   return limit > 0 ? Math.min(room, Math.max(1024, limit)) : room;
+}
+
+/**
+ * Token threshold at which auto-compaction triggers: AUTO_COMPACT_RATIO of the usable budget (honouring both
+ * the model's actual context window and the user's `compactAt` ceiling so smaller 128K/200K models always
+ * compact before `buildMessages` drops turns or the server rejects the prompt).
+ */
+export function autoCompactThreshold(window: number, maxOutput: number, limit = 0): number {
+  return Math.floor(contextBudget(window, maxOutput, limit) * AUTO_COMPACT_RATIO);
 }
 
 /** Drop the oldest entries until the estimate fits `budget`; never drops the last `minKeep`. Returns the start index. */

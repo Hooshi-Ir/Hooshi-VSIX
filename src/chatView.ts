@@ -7,7 +7,7 @@ import { ChatMessage, ChatResult, Delta, HooshiError, ToolCall, ToolDefinition, 
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
 import {
-  AUTO_COMPACT_RATIO,
+  autoCompactThreshold,
   compactionSplit,
   contextWarning,
   DEFAULT_CONTEXT_WINDOW,
@@ -809,31 +809,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 
   /** OpenAI-format history for the next request. `flatten` turns tool rounds into plain text (model without tools). */
   private buildHistory(flatten: boolean, conv: Conversation = this.conversation): ChatMessage[][] {
-    const groups: ChatMessage[][] = [];
+    return this.buildTaggedHistory(flatten, conv).map((g) => g.msgs);
+  }
+
+  private buildTaggedHistory(
+    flatten: boolean,
+    conv: Conversation = this.conversation,
+  ): { msgs: ChatMessage[]; kind: "user" | "summary" | "assistant" }[] {
+    const groups: { msgs: ChatMessage[]; kind: "user" | "summary" | "assistant" }[] = [];
     for (const m of conv.messages) {
       if (m.error && !m.toolCalls?.length) continue;
       if (m.pending && !m.toolCalls?.length) continue;
       if (m.kind === "summary") {
-        groups.push([{ role: "user", content: `[Summary of the earlier part of this conversation]\n${m.content}` }]);
+        groups.push({ kind: "summary", msgs: [{ role: "user", content: `[Summary of the earlier part of this conversation]\n${m.content}` }] });
         continue;
       }
       if (m.role === "user") {
         // typed but not sent yet: it belongs to the next request, not this one
         if (m.queued) continue;
-        groups.push([{ role: "user", content: m.apiContent ?? m.content, ...this.imagesFor(m) }]);
+        groups.push({ kind: "user", msgs: [{ role: "user", content: m.apiContent ?? m.content, ...this.imagesFor(m) }] });
         continue;
       }
       const calls = m.toolCalls ?? [];
       if (!calls.length) {
-        if (m.content) groups.push([{ role: "assistant", content: m.content }]);
+        if (m.content) groups.push({ kind: "assistant", msgs: [{ role: "assistant", content: m.content }] });
         continue;
       }
       const result = (c: ToolCall) => m.toolResults?.[c.id] ?? "Error: no result (the run was interrupted).";
       if (flatten) {
         const text = [m.content, ...calls.map((c) => `[tool ${c.function.name} ${c.function.arguments}]\n${result(c).slice(0, 4000)}`)].filter(Boolean).join("\n\n");
-        groups.push([{ role: "assistant", content: text }]);
+        groups.push({ kind: "assistant", msgs: [{ role: "assistant", content: text }] });
       } else {
-        groups.push([{ role: "assistant", content: m.content || null, tool_calls: calls }, ...calls.map((c): ChatMessage => ({ role: "tool", tool_call_id: c.id, content: result(c) }))]);
+        groups.push({
+          kind: "assistant",
+          msgs: [{ role: "assistant", content: m.content || null, tool_calls: calls }, ...calls.map((c): ChatMessage => ({ role: "tool", tool_call_id: c.id, content: result(c) }))],
+        });
       }
     }
     return groups;
@@ -843,37 +853,107 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     return agent ? agentSystemPrompt(this.roots().map((r) => r.name), vscode.workspace.isTrusted, this.permissionMode === "plan", this.noFolderOpen ? this.roots()[0].fsPath : undefined) : systemPrompt();
   }
 
-  /** System prompt + history trimmed to the model's context window; consecutive user messages merged. */
+  /**
+   * System prompt + history trimmed to the model's context window; consecutive user messages merged.
+   * Crucially, the latest real user prompt (`kind === "user"`) is NEVER dropped — even if a single turn made
+   * dozens of huge tool calls that exceed `budget` or `MAX_REQUEST_MESSAGES`, we keep the user's prompt pinned
+   * and drop only older intermediate tool steps so the model never loses sight of what the user actually asked.
+   */
   private buildMessages(agent: boolean, conv: Conversation = this.conversation, dropped?: { count: number }): ChatMessage[] {
-    const groups = this.buildHistory(!agent, conv);
+    const tagged = this.buildTaggedHistory(!agent, conv);
     const info = this.models.currentInfo();
     const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
     const maxOut = Math.min(config.maxTokens(), info?.maxOutput || config.maxTokens());
     const budget = contextBudget(window, maxOut, config.compactAt());
-    let start = fitToBudget(groups.map((g) => estimateMessages(g)), budget, 1);
-    if (dropped) dropped.count = start;
-    // the first message after the system prompt should be a user message
-    while (start < groups.length - 1 && groups[start][0].role !== "user") start++;
+    const sizes = tagged.map((g) => estimateMessages(g.msgs));
+
+    let lastUserIdx = -1;
+    for (let i = tagged.length - 1; i >= 0; i--) {
+      if (tagged[i].kind === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+
+    const minKeep = lastUserIdx >= 0 ? tagged.length - lastUserIdx : 1;
+    let start = fitToBudget(sizes, budget, minKeep);
+    // the first message after the system prompt must be a user/summary turn, never a dangling assistant/tool turn,
+    // and must NEVER advance past `lastUserIdx`
+    const maxStart = lastUserIdx >= 0 ? lastUserIdx : Math.max(0, tagged.length - 1);
+    while (start < maxStart && tagged[start].msgs[0].role !== "user") start++;
+
+    let selected: ChatMessage[][] = [];
+    let droppedCount = start;
+
+    // Preserve a leading summary when middle turns were evicted, if it still fits alongside the kept tail
+    let tailTokens = 0;
+    for (let i = start; i < tagged.length; i++) tailTokens += sizes[i];
+    const keepLeadingSummary = start > 0 && tagged[0].kind === "summary" && tailTokens + sizes[0] <= budget;
+
+    if (lastUserIdx >= 0 && (tailTokens > budget || tagged.slice(start).reduce((n, g) => n + g.msgs.length, 0) > MAX_REQUEST_MESSAGES - 2)) {
+      // Single giant turn overflow: pin the user's prompt (trimming attached <context> only if necessary)
+      // and keep as many of the MOST RECENT complete tool rounds after it as fit in budget & message cap.
+      start = lastUserIdx;
+      const userMsg = { ...tagged[lastUserIdx].msgs[0] };
+      const maxUserChars = Math.floor(budget * 0.55 * 3.5);
+      if (typeof userMsg.content === "string" && userMsg.content.length > maxUserChars) {
+        userMsg.content = trimStoredApiContent(userMsg.content, maxUserChars);
+      }
+      const userTokens = estimateMessages([userMsg]);
+      const pinSummary = start > 0 && tagged[0].kind === "summary" && userTokens + sizes[0] <= Math.floor(budget * 0.8);
+      let remBudget = Math.max(1024, budget - userTokens - (pinSummary ? sizes[0] : 0));
+      let remMsgs = MAX_REQUEST_MESSAGES - 3 - (pinSummary ? 1 : 0);
+      let tailStart = tagged.length;
+      while (tailStart > lastUserIdx + 1) {
+        const prev = tailStart - 1;
+        const gLen = tagged[prev].msgs.length;
+        if (sizes[prev] > remBudget || gLen > remMsgs) break;
+        remBudget -= sizes[prev];
+        remMsgs -= gLen;
+        tailStart = prev;
+      }
+      const omittedRounds = tailStart - (lastUserIdx + 1);
+      droppedCount = lastUserIdx + Math.max(0, omittedRounds) - (pinSummary ? 1 : 0);
+      if (pinSummary) selected.push(tagged[0].msgs);
+      if (omittedRounds > 0 && typeof userMsg.content === "string") {
+        userMsg.content = `${userMsg.content}\n\n[Note: ${omittedRounds} earlier tool round(s) in this turn were omitted to fit the context window; continue answering the user's request above using the latest tool results below.]`;
+      }
+      selected.push([userMsg], ...tagged.slice(tailStart).map((g) => g.msgs));
+    } else {
+      if (keepLeadingSummary) {
+        selected.push(tagged[0].msgs);
+        droppedCount = Math.max(0, start - 1);
+      }
+      selected.push(...tagged.slice(start).map((g) => g.msgs));
+    }
+
+    // Enforce MAX_REQUEST_MESSAGES on whole groups from the front while NEVER dropping the latest user group
+    while (selected.length > 1 && 1 + selected.reduce((n, g) => n + g.length, 0) > MAX_REQUEST_MESSAGES) {
+      const lastSelUser = selected.map((g) => g[0]?.role === "user").lastIndexOf(true);
+      if (lastSelUser > 0) {
+        selected.shift();
+        droppedCount++;
+      } else if (selected.length > 2) {
+        selected.splice(1, 1);
+        droppedCount++;
+      } else {
+        break;
+      }
+    }
+
+    if (dropped) dropped.count = Math.max(0, droppedCount);
+
     const out: ChatMessage[] = [{ role: "system", content: this.systemFor(agent) }];
-    for (const g of groups.slice(start)) {
+    for (const g of selected) {
       for (const msg of g) {
         const prev = out[out.length - 1];
         if (msg.role === "user" && prev.role === "user") {
           prev.content = `${prev.content}\n\n${msg.content}`;
           if (msg.images?.length) prev.images = [...(prev.images ?? []), ...msg.images];
+        } else {
+          out.push({ ...msg });
         }
-        else out.push({ ...msg });
       }
-    }
-    // the API refuses more than this many messages; drop the oldest whole turns rather than fail the request
-    const cap = MAX_REQUEST_MESSAGES;
-    if (out.length > cap) {
-      let cut = 1;
-      while (cut < out.length && out.length - cut + 1 > cap) cut++;
-      // never start with a tool result: it belongs to the assistant turn above it
-      while (cut < out.length && out[cut].role === "tool") cut++;
-      if (dropped) dropped.count += cut - 1;
-      return [out[0], ...out.slice(cut)];
     }
     return out;
   }
@@ -923,19 +1003,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     await this.pushState();
 
     try {
-      if (config.autoCompact()) {
+      const compactThreshold = () => {
         const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
-        // the user's cap wins; otherwise start a little before the model window is full
-        const at = config.compactAt() > 0 ? config.compactAt() : window * AUTO_COMPACT_RATIO;
-        if (this.estimateContext(agent, conv) > at) {
-          await this.compact(undefined, signal, conv).catch((e) => {
-            this.log.appendLine(`[compact] auto-compact failed: ${(e as Error).message}`);
-            // never lose the beginning of the chat quietly: say it out loud when summarising did not work
-            void vscode.window.showWarningMessage(`فشرده‌سازی خودکار گفتگو انجام نشد (${(e as Error).message})؛ گفتگو طولانی است، پس بخش قدیمی‌ترش فرستاده نمی‌شود. دستی «فشرده‌سازی» را بزنید یا گفتگوی تازه‌ای شروع کنید.`);
-          });
-        }
+        const maxOut = Math.min(config.maxTokens(), info?.maxOutput || config.maxTokens());
+        return autoCompactThreshold(window, maxOut, config.compactAt());
+      };
+      if (config.autoCompact() && this.estimateContext(agent, conv) > compactThreshold()) {
+        await this.compact(undefined, signal, conv).catch((e) => {
+          this.log.appendLine(`[compact] auto-compact failed: ${(e as Error).message}`);
+          void vscode.window.showWarningMessage(`فشرده‌سازی خودکار گفتگو انجام نشد (${(e as Error).message})؛ گفتگو طولانی است، پس بخش قدیمی‌ترش فرستاده نمی‌شود. دستی «فشرده‌سازی» را بزنید یا گفتگوی تازه‌ای شروع کنید.`);
+        });
       }
       for (;;) {
+        // If tool outputs mid-run pushed the conversation past 92% of usable budget, compact proactively between rounds
+        if (rounds > 0 && config.autoCompact() && this.estimateContext(agent, conv) > Math.floor(this.usableContext() * 0.92)) {
+          await this.compact(undefined, signal, conv).catch((e) => {
+            this.log.appendLine(`[compact] mid-run auto-compact failed: ${(e as Error).message}`);
+          });
+        }
         const r: StoredMessage = { role: "assistant", content: "", pending: true };
         reply = r;
         if (rounds === 0 && !agent && status.reason && this.roots().length && config.agent.enabled()) r.notice = status.reason;
@@ -1107,7 +1192,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       return;
     }
     if (!this.queued.get(conv.id)?.length) this.queued.delete(conv.id);
-    conv.messages = conv.messages.filter((m) => !m.queued);
+    const firstQueued = conv.messages.findIndex((m) => m.queued);
+    if (firstQueued >= 0) conv.messages.splice(firstQueued, 1);
     await this.save(conv);
     const previous = this.conversation;
     this.conversation = conv;
@@ -1445,7 +1531,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       const summary = r.content.trim();
       if (!summary) throw new HooshiError("مدل خلاصه‌ای برنگرداند؛ دوباره تلاش کنید.");
       const marker: StoredMessage = { role: "user", kind: "summary", content: summary, compact: { before, after: 0 } };
-      conv.messages = [marker, ...msgs.slice(split)];
+      // If a single giant turn had to split inside its own tool steps (`split > lastUserIdx`), keep the user's
+      // active prompt message verbatim right after the summary so their question is never lost!
+      let lastUserIdx = -1;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === "user" && !msgs[i].kind && !msgs[i].queued) {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      if (lastUserIdx >= 0 && split > lastUserIdx) {
+        conv.messages = [marker, msgs[lastUserIdx], ...msgs.slice(split)];
+      } else {
+        conv.messages = [marker, ...msgs.slice(split)];
+      }
       marker.compact = { before, after: this.estimateContext(agent, conv) };
       this.log.appendLine(`[compact] ${split} messages summarized: ~${before} → ~${marker.compact.after} tokens`);
       await this.save(conv);
@@ -1620,7 +1719,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     const slim: Conversation = {
       ...conversation,
       messages: conversation.messages.map((m) =>
-        m.apiContent && m.apiContent.length > MAX_STORED_API_CONTENT ? { ...m, apiContent: m.apiContent.slice(0, MAX_STORED_API_CONTENT) + "\n… [truncated]" } : m,
+        m.apiContent && m.apiContent.length > MAX_STORED_API_CONTENT ? { ...m, apiContent: trimStoredApiContent(m.apiContent, MAX_STORED_API_CONTENT) } : m,
       ),
     };
     const rest = this.conversations().filter((c) => c.id !== slim.id);
@@ -1824,4 +1923,26 @@ function isContextTooLong(e: HooshiError): boolean {
 function languageId(lang: string): string {
   const l = lang.toLowerCase();
   return LANGS[l] ?? (l || "plaintext");
+}
+
+/**
+ * Truncate stored/oversized `apiContent` (`<context>\n...\n</context>\n\n<prompt>`) by trimming ONLY the
+ * `<context>` attachment block so the user's actual prompt at the tail is never cut off.
+ */
+export function trimStoredApiContent(apiContent: string, limit = MAX_STORED_API_CONTENT): string {
+  if (apiContent.length <= limit) return apiContent;
+  const closeTag = "\n</context>\n\n";
+  const endIdx = apiContent.indexOf(closeTag);
+  if (apiContent.startsWith("<context>\n") && endIdx > 0) {
+    const tail = apiContent.slice(endIdx);
+    const marker = "\n… [truncated]";
+    const headBudget = limit - tail.length - marker.length;
+    if (headBudget >= 256 && headBudget < endIdx) {
+      return apiContent.slice(0, headBudget) + marker + tail;
+    }
+    if (headBudget < 256) {
+      return `<context>\n… [truncated]\n</context>\n\n${apiContent.slice(endIdx + closeTag.length).slice(-Math.max(256, limit - 64))}`;
+    }
+  }
+  return apiContent.slice(0, limit) + "\n… [truncated]";
 }
