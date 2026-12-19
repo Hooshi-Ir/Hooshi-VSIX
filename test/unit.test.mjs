@@ -543,3 +543,107 @@ test("a request refused as busy is retried instead of failing the chat", async (
     globalThis.fetch = realFetch;
   }
 });
+
+// ------------------------------------------------------------------ 0.6: resilience
+
+const { HooshiClient, HooshiError } = require("../out-test/api.js");
+
+function sseResponse(chunks) {
+  const enc = new TextEncoder();
+  const body = new ReadableStream({
+    start(c) {
+      for (const ch of chunks) c.enqueue(enc.encode(ch));
+      c.close();
+    },
+  });
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+const dataChunk = (o) => `data: ${JSON.stringify(o)}\n\n`;
+
+test("chat stream: a dropped connection with partial text keeps it instead of losing the reply", async () => {
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (calls.length === 1) {
+      // the stream delivers two fragments and then breaks mid-stream
+      const enc = new TextEncoder();
+      const parts = [dataChunk({ choices: [{ delta: { content: "سلام " } }] }), dataChunk({ choices: [{ delta: { content: "دنیا" } }] })];
+      const body = new ReadableStream({
+        pull(c) {
+          if (parts.length) c.enqueue(enc.encode(parts.shift()));
+          else c.error(new Error("ECONNRESET"));
+        },
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return sseResponse([
+      dataChunk({ choices: [{ delta: { content: "!" }, finish_reason: "stop" }] }),
+      "data: [DONE]\n\n",
+    ]);
+  };
+  const client = new HooshiClient({ credential: async () => ({ mode: "apikey", token: "hk-abcdefghijklmnopqrstuvwxyz" }), refresh: async () => false, onUnauthorized: () => {}, deviceId: "d" });
+  const deltas = [];
+  const r = await client.chatStream("apikey", { model: "anthropic/claude-sonnet-5-5", messages: [{ role: "user", content: "hi" }] }, (d) => deltas.push(d.content ?? ""));
+  assert.equal(r.interrupted, true, "marked as cut off so the reply is continued");
+  assert.equal(r.content, "سلام دنیا");
+  assert.deepEqual(deltas, ["سلام ", "دنیا"]);
+  assert.equal(calls.length, 1);
+});
+
+test("chat stream: a failure before any text is retried with backoff", async () => {
+  let n = 0;
+  globalThis.fetch = async () => {
+    n++;
+    if (n === 1) throw new TypeError("fetch failed");
+    if (n === 2) return new Response(JSON.stringify({ error: { message: "overloaded", type: "server_error" } }), { status: 503, headers: { "content-type": "application/json" } });
+    return sseResponse([dataChunk({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }), "data: [DONE]\n\n"]);
+  };
+  const client = new HooshiClient({ credential: async () => ({ mode: "apikey", token: "hk-abcdefghijklmnopqrstuvwxyz" }), refresh: async () => false, onUnauthorized: () => {}, deviceId: "d" });
+  const r = await client.chatStream("apikey", { model: "m", messages: [{ role: "user", content: "hi" }] }, () => {});
+  assert.equal(r.content, "ok");
+  assert.equal(n, 3);
+});
+
+test("chat stream: context_too_long is never retried and carries its code", async () => {
+  let n = 0;
+  globalThis.fetch = async () => {
+    n++;
+    const enc = new TextEncoder();
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(enc.encode(dataChunk({ error: { message: "prompt is too long", type: "invalid_request_error", code: "context_too_long" } })));
+        c.enqueue(enc.encode("data: [DONE]\n\n"));
+        c.close();
+      },
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const client = new HooshiClient({ credential: async () => ({ mode: "apikey", token: "hk-abcdefghijklmnopqrstuvwxyz" }), refresh: async () => false, onUnauthorized: () => {}, deviceId: "d" });
+  await assert.rejects(
+    client.chatStream("apikey", { model: "m", messages: [{ role: "user", content: "hi" }] }, () => {}),
+    (e) => e instanceof HooshiError && e.code === "context_too_long",
+  );
+  assert.equal(n, 1);
+});
+
+test("chat stream: a reply cut at the output limit reports finish_reason=length so it can be continued", async () => {
+  globalThis.fetch = async () =>
+    sseResponse([dataChunk({ choices: [{ delta: { content: "half an answer" }, finish_reason: "length" }] }), "data: [DONE]\n\n"]);
+  const client = new HooshiClient({ credential: async () => ({ mode: "apikey", token: "hk-abcdefghijklmnopqrstuvwxyz" }), refresh: async () => false, onUnauthorized: () => {}, deviceId: "d" });
+  const r = await client.chatStream("apikey", { model: "m", messages: [{ role: "user", content: "hi" }] }, () => {});
+  assert.equal(r.finishReason, "length");
+  assert.equal(r.content, "half an answer");
+});
+
+test("chat stream: a stream that closes with no text and no finish at all is retried", async () => {
+  let n = 0;
+  globalThis.fetch = async () => {
+    n++;
+    if (n === 1) return new Response(new ReadableStream({ start(c) { c.close(); } }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    return sseResponse([dataChunk({ choices: [{ delta: { content: "second try" }, finish_reason: "stop" }] }), "data: [DONE]\n\n"]);
+  };
+  const client = new HooshiClient({ credential: async () => ({ mode: "apikey", token: "hk-abcdefghijklmnopqrstuvwxyz" }), refresh: async () => false, onUnauthorized: () => {}, deviceId: "d" });
+  const r = await client.chatStream("apikey", { model: "m", messages: [{ role: "user", content: "hi" }] }, () => {});
+  assert.equal(r.content, "second try");
+  assert.equal(n, 2);
+});

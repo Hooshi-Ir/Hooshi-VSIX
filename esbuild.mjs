@@ -26,7 +26,8 @@ const builds = test
       { ...common, entryPoints: ["src/extension.ts"], outfile: "dist/extension.js", platform: "node", format: "cjs", target: "node18", external: ["vscode"] },
       // chat webview (browser)
       { ...common, entryPoints: ["webview/main.ts"], outfile: "dist/webview.js", platform: "browser", format: "iife", target: "es2022" },
-      { ...common, entryPoints: ["webview/style.css"], outfile: "dist/webview.css", sourcemap: false },
+      // bundled fonts live in media/fonts (outside the bundle): keep their url() as written
+      { ...common, entryPoints: ["webview/style.css"], outfile: "dist/webview.css", sourcemap: false, external: ["../media/fonts/*"] },
     ];
 
 if (watch) {

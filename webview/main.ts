@@ -292,6 +292,44 @@ function logoMark(size = ""): HTMLElement | undefined {
   return src ? h("img", { class: `logo-mark ${size}`.trim(), src, alt: "", "aria-hidden": "true", width: "88", height: "88" }) : undefined;
 }
 
+/**
+ * The 3D animated hero behind the welcome and empty-chat screens: an isometric neon-red floor grid,
+ * a tilted orbit with glowing moons, a breathing halo and four floating glass tiles (all CSS 3D, no scripts).
+ */
+function heroStage(size: "lg" | "sm" = "lg"): HTMLElement {
+  const NS = "http://www.w3.org/2000/svg";
+  const tile = (cls: string, path: string) => {
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const p = document.createElementNS(NS, "path");
+    p.setAttribute("d", path);
+    svg.append(p);
+    return h("div", { class: `hero-tile ${cls}` }, svg);
+  };
+  return h(
+    "div",
+    { class: `hero hero-${size}`, "aria-hidden": "true" },
+    h("div", { class: "hero-glow" }),
+    h("div", { class: "hero-floor" }),
+    h(
+      "div",
+      { class: "hero-orbit" },
+      h("div", { class: "hero-ring r1" }),
+      h("div", { class: "hero-ring r2" }),
+      h("div", { class: "hero-ring r3" }),
+      h("div", { class: "hero-moon m1" }),
+      h("div", { class: "hero-moon m2" }),
+      h("div", { class: "hero-moon m3" }),
+    ),
+    // floating glass tiles: code, bolt, chat, gauge
+    tile("t1", "m16 18 6-6-6-6M8 6l-6 6 6 6"),
+    tile("t2", "M13 2 3 14h9l-1 8 10-12h-9l1-8z"),
+    tile("t3", "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"),
+    tile("t4", "M12 14l4-4M3.3 19a10 10 0 1 1 17.4 0"),
+  );
+}
+
 function signInScreen(): HTMLElement {
   const btn1 = h("button", { class: "primary" }, "ورود با حساب هوشی");
   btn1.onclick = () => send({ type: "signIn" });
@@ -299,7 +337,8 @@ function signInScreen(): HTMLElement {
   btn2.onclick = () => send({ type: "useApiKey" });
   return h(
     "div",
-    { class: "welcome", dir: "rtl" },
+    { class: "welcome hero-wrap", dir: "rtl" },
+    heroStage("lg"),
     logoMark(),
     h("div", { class: "logo" }, "هوشی"),
     h("p", {}, "دستیار کدنویسی هوشی: Claude، GPT و Gemini داخل VS Code."),
@@ -671,7 +710,7 @@ function messagesView(s: UiState): HTMLElement {
       b.onclick = () => send({ type: "send", text: t });
       return b;
     });
-    list.append(h("div", { class: "empty", dir: "rtl" }, logoMark("small"), h("div", { class: "logo small" }, "هوشی"), h("p", {}, "دربارهٔ کدتان بپرسید. فایل باز یا متن انتخاب‌شده خودکار پیوست می‌شود."), h("div", { class: "suggestions" }, ...chips)));
+    list.append(h("div", { class: "empty hero-wrap", dir: "rtl" }, heroStage("sm"), logoMark("small"), h("div", { class: "logo small" }, "هوشی"), h("p", {}, "دربارهٔ کدتان بپرسید. فایل باز یا متن انتخاب‌شده خودکار پیوست می‌شود."), h("div", { class: "suggestions" }, ...chips)));
   }
   s.messages.forEach((m, i) => list.append(messageView(m, i, i === s.messages.length - 1)));
   if (s.compacting) list.append(h("div", { class: "marker" }, "در حال خلاصه‌سازی گفتگو…"));

@@ -8,7 +8,8 @@ export const config = {
   siteUrl: () => trim(cfg().get<string>("siteUrl") || "https://hooshi.ai"),
   defaultModel: () => cfg().get<string>("defaultModel") || "anthropic/claude-sonnet-5-5",
   temperature: () => cfg().get<number>("temperature") ?? 0.3,
-  maxTokens: () => cfg().get<number>("maxTokens") ?? 8192,
+  /** the reply cap; the server clamps it to the model's max output (up to 32K) — same idea as Claude Code's 32K default */
+  maxTokens: () => cfg().get<number>("maxTokens") ?? 32000,
   includeActiveFile: () => cfg().get<boolean>("includeActiveFile") ?? true,
   systemPrompt: () => cfg().get<string>("systemPrompt") || "",
   showReasoning: () => cfg().get<boolean>("showReasoning") ?? true,

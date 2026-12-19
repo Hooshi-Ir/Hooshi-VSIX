@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { ChatMessage, ChatResult, HooshiError, ToolCall, ToolDefinition } from "./api";
+import { ChatMessage, ChatResult, Delta, HooshiError, ToolCall, ToolDefinition } from "./api";
 import { AuthManager } from "./auth";
 import { billingUrl, config } from "./config";
 import {
@@ -50,6 +50,10 @@ const SUBAGENT_MAX_CALLS = 60;
 const MAX_REQUEST_MESSAGES = 500;
 /** in-flight sub-agent requests: the whole batch of 8 runs at once (the server allows far more per account) */
 const SUBAGENT_CONCURRENCY = 8;
+/** a reply cut off by the output cap (or a dropped stream) is continued automatically this many times */
+const CONTINUE_LIMIT = 5;
+const CONTINUE_PROMPT =
+  "Your previous response was cut off because it reached the output token limit. Continue exactly from where you left off and finish the response — do not repeat what you already wrote and do not start over. If you were inside a code fence or a table, start a new fence or table header first.";
 
 /** tool names in the agents list (the chat has its own labels) */
 const TOOL_NAMES_FA: Record<string, string> = {
@@ -913,29 +917,64 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
           this.log.appendLine(`[context] ${dropped.count} older turn(s) did not fit the window and were not sent; auto-compact is ${config.autoCompact() ? "on" : "off"}`);
           void vscode.window.setStatusBarMessage(`$(warning) ${fa(dropped.count)} پیام قدیمی‌تر برای جا شدن در پنجرهٔ زمینه فرستاده نشد — «فشرده‌سازی» را بزنید تا خلاصه شوند.`, 8000);
         }
-        const result = await this.auth.client.chatStream(
-          cred.mode,
-          { model, messages: outgoing, signal, tools: agent ? toolDefinitions(this.writeAllowed()) : undefined, reasoningEffort: effort },
-          (d) => {
-            if (d.content) r.content += d.content;
-            if (d.reasoning) r.reasoning = (r.reasoning ?? "") + d.reasoning;
-            // deltas only reach the webview for the visible conversation; a background run repaints on state pushes
-            if ((d.content || d.reasoning) && conv.id === this.conversation.id) this.post({ type: "delta", index, content: d.content, reasoning: d.reasoning });
-          },
-        );
-        r.content = result.content || r.content;
-        r.reasoning = result.reasoning || r.reasoning;
-        this.addCost(result.meta);
-        if (result.meta?.cost != null) {
-          totals.cost += result.meta.cost;
-          totals.hasCost = true;
-          totals.currency = result.meta.currency ?? totals.currency;
+        const onDelta = (d: Delta) => {
+          if (d.content) r.content += d.content;
+          if (d.reasoning) r.reasoning = (r.reasoning ?? "") + d.reasoning;
+          // deltas only reach the webview for the visible conversation; a background run repaints on state pushes
+          if ((d.content || d.reasoning) && conv.id === this.conversation.id) this.post({ type: "delta", index, content: d.content, reasoning: d.reasoning });
+        };
+        let result: ChatResult | undefined;
+        let continuations = 0;
+        for (;;) {
+          try {
+            result = await this.auth.client.chatStream(
+              cred.mode,
+              { model, messages: outgoing, signal, tools: agent ? toolDefinitions(this.writeAllowed()) : undefined, reasoningEffort: effort },
+              onDelta,
+            );
+          } catch (e) {
+            // the chat outgrew the model window: summarize older turns and try this same round once more
+            if (e instanceof HooshiError && isContextTooLong(e) && !signal.aborted) {
+              this.log.appendLine(`[context] rejected as too long: ${e.message}; compacting and retrying`);
+              // the pending placeholder is kept out of the summary and put back right after
+              const at = conv.messages.indexOf(r);
+              if (at >= 0) conv.messages.splice(at, 1);
+              const ok = await this.compact(undefined, signal, conv, 2).catch((ce) => {
+                this.log.appendLine(`[compact] compact after context_too_long failed: ${(ce as Error).message}`);
+                return false;
+              });
+              conv.messages.push(r);
+              if (!ok) throw e;
+              outgoing.splice(0, outgoing.length, ...this.buildMessages(agent, conv, dropped));
+              continue;
+            }
+            throw e;
+          }
+          if (result.meta?.cost != null) {
+            totals.cost += result.meta.cost;
+            totals.hasCost = true;
+            totals.currency = result.meta.currency ?? totals.currency;
+          }
+          this.addCost(result.meta);
+          // the answer was cut off (output token cap, or the connection dropped mid-reply): continue it seamlessly.
+          // a dropped stream's half-streamed tool calls are never run — the continuation asks for them again
+          const cutOff = (result.finishReason === "length" || result.finishReason === "interrupted" || result.interrupted) && !signal.aborted;
+          if (cutOff) result.toolCalls = [];
+          if (!cutOff) break;
+          if (continuations >= CONTINUE_LIMIT) {
+            r.notice = "پاسخ به سقف طول رسید؛ اگر ادامه لازم است بنویسید «ادامه بده».";
+            break;
+          }
+          continuations++;
+          this.log.appendLine(`[chat] continuing a cut-off reply (${result.finishReason ?? "interrupted"}, ${r.content.length} chars so far)`);
+          if (r.content) outgoing.push({ role: "assistant", content: r.content });
+          outgoing.push({ role: "user", content: CONTINUE_PROMPT });
+          if (conv.id === this.conversation.id) await this.pushState();
         }
         rounds++;
 
         if (!agent || !result.toolCalls.length) {
           r.pending = false;
-          if (result.finishReason === "length") r.notice = "پاسخ به سقف طول (hooshi.maxTokens) رسید.";
           break;
         }
 
@@ -1287,17 +1326,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   }
 
   /** Summarize older turns with the current model and keep the last few messages verbatim. */
-  private async compact(focus: string | undefined, signal: AbortSignal, conv: Conversation = this.conversation): Promise<void> {
+  private async compact(focus: string | undefined, signal: AbortSignal, conv: Conversation = this.conversation, keep = KEEP_VERBATIM): Promise<boolean> {
     const cred = await this.auth.credential();
-    if (!cred) return;
+    if (!cred) return false;
     const msgs = conv.messages;
     const split = compactionSplit(
       msgs.map((m) => ({ role: m.kind === "summary" ? "summary" : m.role, skip: !!m.pending || (!!m.error && !m.toolCalls) })),
-      KEEP_VERBATIM,
+      keep,
     );
     if (split <= 0) {
-      void vscode.window.showInformationMessage("گفتگو برای فشرده‌سازی هنوز کوتاه است.");
-      return;
+      if (keep === KEEP_VERBATIM) void vscode.window.showInformationMessage("گفتگو برای فشرده‌سازی هنوز کوتاه است.");
+      return false;
     }
     const agent = this.agentStatus().enabled;
     const before = this.estimateContext(agent, conv);
@@ -1320,7 +1359,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       const r = await this.auth.client.complete(cred.mode, {
         model: this.models.current,
         signal,
-        maxTokens: 2048,
+        maxTokens: 8000,
         temperature: 0.2,
         messages: [
           {
@@ -1339,6 +1378,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       marker.compact = { before, after: this.estimateContext(agent, conv) };
       this.log.appendLine(`[compact] ${split} messages summarized: ~${before} → ~${marker.compact.after} tokens`);
       await this.save(conv);
+      return true;
     } finally {
       this.compacting = false;
     }
@@ -1531,6 +1571,12 @@ const LANGS: Record<string, string> = {
   zsh: "shellscript", shell: "shellscript", yml: "yaml", md: "markdown", rb: "ruby", rs: "rust", cs: "csharp", "c#": "csharp",
   "c++": "cpp", kt: "kotlin", golang: "go", html: "html", vue: "vue", dockerfile: "dockerfile", ps1: "powershell",
 };
+
+/** The server's or an upstream provider's way of saying "this conversation no longer fits the model window". */
+function isContextTooLong(e: HooshiError): boolean {
+  if (e.code === "context_too_long") return true;
+  return /too long|context.{0,20}(exceed|length|limit|window)|maximum context|too many tokens|prompt is too long|input is too long/i.test(e.message);
+}
 
 function languageId(lang: string): string {
   const l = lang.toLowerCase();

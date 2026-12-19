@@ -1,8 +1,21 @@
 import { config } from "./config";
-import { describeNetworkError, errorChain, RETRY_DELAY_MS, shouldRetry } from "./net";
+import { describeNetworkError, errorChain } from "./net";
 
 /** how many times a "too many requests in flight" refusal is retried before it becomes an error */
 const BUSY_RETRIES = 4;
+/** connection attempts before a request counts as failed (dropped connections, timeouts) */
+const CONNECT_ATTEMPTS = 3;
+const CONNECT_BACKOFF_MS = 700;
+/** attempts of a chat stream that failed before any text arrived (rate limit, overloaded upstream, dropped connection) */
+const STREAM_ATTEMPTS = 4;
+const STREAM_BACKOFF_MS = 1200;
+
+/** A failure worth trying again: no answer from the model yet (network, overload, rate limit). */
+function isTransient(e: unknown): boolean {
+  if (!(e instanceof HooshiError)) return true;
+  if (e.code === "context_too_long") return false;
+  return e.code === "network" || e.status === 429 || e.status >= 500;
+}
 import type { UiUsage } from "./protocol";
 import { readSse } from "./sse";
 import { IdeUsageResponse, normalizeIdeUsage, normalizeV1Usage, parsePlanUsage, PlanUsage, RawPlanUsage, UsageWindow, V1UsageResponse } from "./usage";
@@ -172,6 +185,8 @@ export interface ChatResult {
   finishReason?: string;
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
   toolCalls: ToolCall[];
+  /** the connection dropped mid-answer: `content` is what had arrived, and the caller can continue it */
+  interrupted?: boolean;
 }
 
 export interface Delta {
@@ -272,7 +287,7 @@ export class HooshiClient {
     return new HooshiError(revokedMessage(mode, code), 401, code, "signin");
   }
 
-  /** fetch + readable network errors + one retry when the request certainly never left this machine. */
+  /** fetch + readable network errors + backoff retries: a dropped connection must not end the chat. */
   private async fetchWithRetry(path: string, init: RequestInit, url = config.apiBaseUrl() + path): Promise<Response> {
     const method = init.method ?? "GET";
     for (let attempt = 0; ; attempt++) {
@@ -282,9 +297,10 @@ export class HooshiClient {
         if ((e as Error).name === "AbortError" || init.signal?.aborted) throw e;
         const d = describeNetworkError(e);
         this.log(`[net] ${method} ${path} failed (attempt ${attempt + 1}): ${d.code} — ${errorChain(e)}`);
-        if (shouldRetry(e, attempt, !!init.signal?.aborted)) {
-          this.log(`[net] retrying ${method} ${path} in ${RETRY_DELAY_MS}ms (request was never sent)`);
-          await delay(RETRY_DELAY_MS, init.signal ?? undefined);
+        if (attempt < CONNECT_ATTEMPTS - 1) {
+          const wait = CONNECT_BACKOFF_MS * 2 ** attempt;
+          this.log(`[net] retrying ${method} ${path} in ${wait}ms`);
+          await delay(wait, init.signal ?? undefined);
           if (init.signal?.aborted) throw e;
           continue;
         }
@@ -401,55 +417,110 @@ export class HooshiClient {
 
   /** Streaming chat completion. Resolves with the full text and tool calls; throws HooshiError or AbortError. */
   async chatStream(mode: Mode, o: ChatOptions, onDelta: (d: Delta) => void): Promise<ChatResult> {
-    const res = await this.request(this.chatPath(mode), { method: "POST", body: this.body(o, true), signal: o.signal, headers: { Accept: "text/event-stream", ...this.purposeHeaders(o) } });
-    const out: ChatResult = { content: "", reasoning: "", toolCalls: [] };
-    const calls = new ToolCallAccumulator();
-    if (!res.body) throw new HooshiError("پاسخی از سرور دریافت نشد.", 502);
-    try {
-      for await (const data of readSse(res.body)) {
-        if (data === "[DONE]") break;
-        let chunk: StreamChunk;
-        try {
-          chunk = JSON.parse(data) as StreamChunk;
-        } catch {
+    for (let attempt = 1; ; attempt++) {
+      let res: Response;
+      try {
+        res = await this.request(this.chatPath(mode), { method: "POST", body: this.body(o, true), signal: o.signal, headers: { Accept: "text/event-stream", ...this.purposeHeaders(o) } });
+      } catch (e) {
+        if (attempt < STREAM_ATTEMPTS && isTransient(e) && !o.signal?.aborted) {
+          const wait = STREAM_BACKOFF_MS * 2 ** (attempt - 1);
+          this.log(`[net] chat request failed (${(e as Error).message}); retrying in ${wait}ms`);
+          await delay(wait, o.signal);
+          if (o.signal?.aborted) throw e;
           continue;
         }
-        if (chunk.error) {
-          const code = String(chunk.error.code ?? chunk.error.type ?? "");
-          const billing = BALANCE_CODES.includes(code) || PLAN_CODES.includes(code) || code === "spend_limit_reached";
-          const message = billing ? paymentMessage(code, chunk.error.message) : chunk.error.message || "خطا در دریافت پاسخ از مدل.";
-          throw new HooshiError(message, typeof chunk.error.code === "number" ? chunk.error.code : billing ? 402 : 502, code, billing ? "billing" : undefined);
-        }
-        if (chunk.hooshi) out.meta = chunk.hooshi;
-        if (chunk.usage) out.usage = chunk.usage;
-        const choice = chunk.choices?.[0];
-        if (!choice) continue;
-        const d = choice.delta ?? {};
-        const delta: Delta = {};
-        if (d.content) {
-          out.content += d.content;
-          delta.content = d.content;
-        }
-        const r = d.reasoning_content ?? d.reasoning;
-        if (r) {
-          out.reasoning += r;
-          delta.reasoning = r;
-        }
-        if (d.tool_calls?.length) {
-          calls.add(d.tool_calls);
-          delta.toolCalls = calls.size;
-        }
-        if (delta.content || delta.reasoning || delta.toolCalls) onDelta(delta);
-        if (choice.finish_reason) out.finishReason = choice.finish_reason;
+        throw e;
       }
-    } catch (e) {
-      if ((e as Error).name === "AbortError" || o.signal?.aborted || e instanceof HooshiError) throw e;
-      // connection dropped while streaming: the request was sent, so never retry
-      this.log(`[net] stream interrupted: ${errorChain(e)}`);
-      throw networkError(e);
+      const out: ChatResult = { content: "", reasoning: "", toolCalls: [] };
+      const calls = new ToolCallAccumulator();
+      if (!res.body) throw new HooshiError("پاسخی از سرور دریافت نشد.", 502);
+      let sawDone = false;
+      let emitted = false;
+      try {
+        for await (const data of readSse(res.body)) {
+          if (data === "[DONE]") {
+            sawDone = true;
+            break;
+          }
+          let chunk: StreamChunk;
+          try {
+            chunk = JSON.parse(data) as StreamChunk;
+          } catch {
+            continue;
+          }
+          if (chunk.error) {
+            const code = String(chunk.error.code ?? chunk.error.type ?? "");
+            const billing = BALANCE_CODES.includes(code) || PLAN_CODES.includes(code) || code === "spend_limit_reached";
+            const message = billing ? paymentMessage(code, chunk.error.message) : chunk.error.message || "خطا در دریافت پاسخ از مدل.";
+            const status = typeof chunk.error.code === "number" ? chunk.error.code : billing ? 402 : 502;
+            throw new HooshiError(message, code === "context_too_long" ? 400 : status, code, billing ? "billing" : undefined);
+          }
+          if (chunk.hooshi) out.meta = chunk.hooshi;
+          if (chunk.usage) out.usage = chunk.usage;
+          const choice = chunk.choices?.[0];
+          if (!choice) continue;
+          const d = choice.delta ?? {};
+          const delta: Delta = {};
+          if (d.content) {
+            out.content += d.content;
+            delta.content = d.content;
+          }
+          const r = d.reasoning_content ?? d.reasoning;
+          if (r) {
+            out.reasoning += r;
+            delta.reasoning = r;
+          }
+          if (d.tool_calls?.length) {
+            calls.add(d.tool_calls);
+            delta.toolCalls = calls.size;
+          }
+          if (delta.content || delta.reasoning || delta.toolCalls) {
+            emitted = true;
+            onDelta(delta);
+          }
+          if (choice.finish_reason) out.finishReason = choice.finish_reason;
+        }
+      } catch (e) {
+        if ((e as Error).name === "AbortError" || o.signal?.aborted) throw e;
+        // a stream the provider cut off with nothing shown yet is simply tried again
+        if (!emitted && attempt < STREAM_ATTEMPTS && (isTransient(e) || !(e instanceof HooshiError))) {
+          const wait = STREAM_BACKOFF_MS * 2 ** (attempt - 1);
+          this.log(`[net] stream failed before any content (${errorChain(e)}); retrying in ${wait}ms`);
+          await delay(wait, o.signal);
+          if (o.signal?.aborted) throw e;
+          continue;
+        }
+        // an error chunk is a real answer from the model: pass it on, unless it was a transient failure with content to keep
+        if (!(e instanceof HooshiError) || (isTransient(e) && (out.content || out.reasoning))) {
+          if (out.content || out.reasoning) {
+            this.log(`[net] stream dropped after ${out.content.length} chars: ${errorChain(e)}`);
+            out.interrupted = true;
+            out.toolCalls = calls.result();
+            return out;
+          }
+        }
+        if (e instanceof HooshiError) throw e;
+        this.log(`[net] stream interrupted: ${errorChain(e)}`);
+        throw networkError(e);
+      }
+      out.toolCalls = calls.result();
+      // a stream that closes without a finish_reason/[DONE] was cut off along the way: keep the partial answer
+      if (!sawDone && !out.finishReason) {
+        if (out.content || out.reasoning) {
+          this.log(`[net] stream ended unexpectedly after ${out.content.length} chars`);
+          out.interrupted = true;
+          return out;
+        }
+        if (attempt < STREAM_ATTEMPTS && !o.signal?.aborted) {
+          const wait = STREAM_BACKOFF_MS * 2 ** (attempt - 1);
+          this.log(`[net] empty stream; retrying in ${wait}ms`);
+          await delay(wait, o.signal);
+          if (o.signal?.aborted) throw new HooshiError("پاسخ دریافت نشد.", 0, "aborted");
+          continue;
+        }
+      }
+      return out;
     }
-    out.toolCalls = calls.result();
-    return out;
   }
 
   /** Non-streaming completion (inline suggestions, commit messages). */
