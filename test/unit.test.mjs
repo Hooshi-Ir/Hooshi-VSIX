@@ -470,7 +470,7 @@ test("images: a stored message whose context was truncated mid-image still gets 
   assert.equal(out.apiContent, "این اسکرین‌شات رو ببین");
 });
 
-test("spawn_agents: runs every agent, reports each one back, and refuses a runaway list", async () => {
+test("spawn_agents: runs every agent, reports each one back, and accepts larger batches", async () => {
   const { runTool } = require("../out-test/tools.js");
   const started = [];
   const host = {
@@ -491,11 +491,11 @@ test("spawn_agents: runs every agent, reports each one back, and refuses a runaw
   assert.ok(out.output.includes("### broken — failed") && out.output.includes("خطا: تست"));
   assert.ok(out.output.includes("changed: src/x.ts"));
 
-  // an agent without a task is not started, and the list is capped
+  // an agent without a task is not started
   assert.ok(!(await runTool(host, "spawn_agents", { agents: [{ title: "x", task: "  " }] })).ok);
   const many = Array.from({ length: 9 }, (_, i) => ({ title: `a${i}`, task: "t" }));
-  const tooMany = await runTool(host, "spawn_agents", { agents: many });
-  assert.ok(!tooMany.ok && /at most 8/.test(tooMany.output));
+  assert.ok((await runTool(host, "spawn_agents", { agents: many })).ok);
+  assert.deepEqual(started.slice(-9), many.map(a => a.title));
   // no host support (e.g. inside a sub-agent): told plainly instead of crashing
   const nested = await runTool({ ...host, spawnAgents: undefined }, "spawn_agents", { agents: [{ title: "a", task: "t" }] });
   assert.ok(!nested.ok && /not available/.test(nested.output));
@@ -645,5 +645,49 @@ test("chat stream: a stream that closes with no text and no finish at all is ret
   const client = new HooshiClient({ credential: async () => ({ mode: "apikey", token: "hk-abcdefghijklmnopqrstuvwxyz" }), refresh: async () => false, onUnauthorized: () => {}, deviceId: "d" });
   const r = await client.chatStream("apikey", { model: "m", messages: [{ role: "user", content: "hi" }] }, () => {});
   assert.equal(r.content, "second try");
+  assert.equal(n, 2);
+});
+
+test("sub-agent: 310 calls, bounded history, interrupted tool and long report", async () => {
+  const { ChatViewProvider } = require("../out-test/chatView.js");
+  const view = Object.create(ChatViewProvider.prototype);
+  let n = 0;
+  const chatStream = async (_, { messages }) => {
+    assert.ok(messages.length <= 500 && messages[1].content.startsWith("audit"));
+    assert.notEqual(messages[2]?.role, "tool");
+    n++;
+    const call = { id: String(n), type: "function", function: { name: "search", arguments: JSON.stringify({ query: `test${n}` }) } };
+    if (n <= 310) return { toolCalls: [call], content: "" };
+    if (n === 311) return { toolCalls: [call], content: "", interrupted: true };
+    return { toolCalls: [], content: String(n), finishReason: n < 319 ? "length" : "stop" };
+  };
+  Object.assign(view, {
+    models: { displayName: m => m }, roots: () => [], usableContext: () => 100000,
+    auth: { client: { chatStream } }, addCost() {}, schedulePush() {}, log: { appendLine() {} }, redact: s => s,
+    subAgentHost: () => ({ trusted: true, roots: [{ name: "ws", fsPath: process.cwd() + "/test" }], signal: new AbortController().signal }),
+  });
+  const result = await view.runSubAgent({ title: "test", task: "audit" }, 0, {
+    step: { agents: [{ id: "agent" }] }, model: "m", tools: [], cred: { mode: "apikey", token: "dummy" }, signal: new AbortController().signal,
+  });
+  assert.equal(result.ok, true, result.output);
+  assert.equal(result.steps, 310);
+  assert.equal(result.output, "312313314315316317318319");
+});
+
+test("chat stream: reset during tool arguments retries without executing a fragment", async () => {
+  let n = 0;
+  globalThis.fetch = async () => {
+    if (++n > 1) return sseResponse([dataChunk({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })]);
+    let sent = false;
+    return new Response(new ReadableStream({ pull(c) {
+      if (sent) return c.error(new Error("ECONNRESET"));
+      sent = true;
+      c.enqueue(new TextEncoder().encode(dataChunk({ choices: [{ delta: { tool_calls: [{ index: 0, id: "a", function: { name: "search", arguments: "{" } }] } }] })));
+    } }));
+  };
+  const client = new HooshiClient({ credential: async () => ({ mode: "apikey", token: "dummy" }), deviceId: "d" });
+  const result = await client.chatStream("apikey", { model: "m", messages: [] }, () => {});
+  assert.equal(result.content, "ok");
+  assert.deepEqual(result.toolCalls, []);
   assert.equal(n, 2);
 });

@@ -44,14 +44,15 @@ const LOOP_LIMIT = 6;
 const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
 /** an unnamed attachment up to this size is sniffed for image bytes too (a pasted screenshot has no proper name) */
 const MAX_SNIFF_BYTES = 2_000_000;
-/** a sub-agent stops after this many tool calls (it is a helper, not a runaway) */
-const SUBAGENT_MAX_CALLS = 60;
 /** the API rejects a longer message list (config('hooshi.ide.max_messages') = 600); leave headroom */
 const MAX_REQUEST_MESSAGES = 500;
 /** in-flight sub-agent requests: the whole batch of 8 runs at once (the server allows far more per account) */
 const SUBAGENT_CONCURRENCY = 8;
-/** a reply cut off by the output cap (or a dropped stream) is continued automatically this many times */
-const CONTINUE_LIMIT = 5;
+/** Stop stalled continuations, not long answers that are making progress. */
+function stalled(result: ChatResult, previous: string): boolean {
+  return !result.content.trim() || previous.endsWith(result.content);
+}
+const RETRY_TOOL = "The previous output was interrupted. Incomplete tool calls did not run. Retry any unfinished call with shorter arguments; split large edits. Do not repeat completed work.";
 const CONTINUE_PROMPT =
   "Your previous response was cut off because it reached the output token limit. Continue exactly from where you left off and finish the response — do not repeat what you already wrote and do not start over. If you were inside a code fence or a table, start a new fence or table header first.";
 
@@ -924,7 +925,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
           if ((d.content || d.reasoning) && conv.id === this.conversation.id) this.post({ type: "delta", index, content: d.content, reasoning: d.reasoning });
         };
         let result: ChatResult | undefined;
-        let continuations = 0;
+        let stalls = 0;
+        let partial = "";
         for (;;) {
           try {
             result = await this.auth.client.chatStream(
@@ -961,14 +963,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
           const cutOff = (result.finishReason === "length" || result.finishReason === "interrupted" || result.interrupted) && !signal.aborted;
           if (cutOff) result.toolCalls = [];
           if (!cutOff) break;
-          if (continuations >= CONTINUE_LIMIT) {
-            r.notice = "پاسخ به سقف طول رسید؛ اگر ادامه لازم است بنویسید «ادامه بده».";
+          stalls = stalled(result, partial) ? stalls + 1 : 0;
+          if (stalls >= LOOP_LIMIT) {
+            r.notice = "ادامهٔ پاسخ چند بار بدون پیشرفت قطع شد.";
             break;
           }
-          continuations++;
+          partial = r.content;
           this.log.appendLine(`[chat] continuing a cut-off reply (${result.finishReason ?? "interrupted"}, ${r.content.length} chars so far)`);
-          if (r.content) outgoing.push({ role: "assistant", content: r.content });
-          outgoing.push({ role: "user", content: CONTINUE_PROMPT });
+          if (result.content) outgoing.push({ role: "assistant", content: result.content });
+          outgoing.push({ role: "user", content: result.content ? CONTINUE_PROMPT : RETRY_TOOL });
           if (conv.id === this.conversation.id) await this.pushState();
         }
         rounds++;
@@ -1203,13 +1206,54 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         ];
         let rounds = 0;
         let calls = 0;
+        let partial = "";
+        let stalls = 0;
+        let lastSignature = "";
+        let repeats = 0;
+        let budget = this.usableContext();
+        // Keep the task pinned. Evict whole turns only: a tool result must never lose its call.
+        const trim = (force = false) => {
+          const before = messages.length;
+          while (messages.length > 2 && (force || messages.length > MAX_REQUEST_MESSAGES || estimateMessages(messages) > budget)) {
+            let end = 3;
+            while (end < messages.length && messages[end].role !== "assistant") end++;
+            if (end === messages.length) break;
+            messages.splice(2, end - 2);
+            force = false;
+          }
+          if (messages.length === before) return false;
+          messages[1].content = `${spec.task}\n[Older turns omitted. ${calls} tool calls already made. Changed files: ${[...files].join(", ") || "none"}. Check current state before repeating edits.]`;
+          return true;
+        };
         try {
           for (;;) {
             if (signal.aborted) throw new Error("stopped");
-            const result = await this.auth.client.chatStream(cred.mode, { model, messages, signal, tools, reasoningEffort: effort }, () => undefined);
+            trim();
+            let result: ChatResult;
+            try {
+              result = await this.auth.client.chatStream(cred.mode, { model, messages, signal, tools, reasoningEffort: effort }, () => undefined);
+            } catch (e) {
+              if (!(e instanceof HooshiError) || !isContextTooLong(e) || signal.aborted) throw e;
+              budget = Math.floor(estimateMessages(messages) * 0.7);
+              if (!trim(true)) throw e;
+              continue;
+            }
+            if (signal.aborted) throw new Error("stopped");
             this.addCost(result.meta);
             rounds++;
+            if (result.interrupted || result.finishReason === "length" || result.finishReason === "interrupted") {
+              stalls = stalled(result, partial) ? stalls + 1 : 0;
+              if (stalls >= LOOP_LIMIT) throw new Error("ادامهٔ پاسخ چند بار بدون پیشرفت قطع شد.");
+              partial += result.content;
+              if (result.content) messages.push({ role: "assistant", content: result.content });
+              messages.push({ role: "user", content: result.content ? CONTINUE_PROMPT : RETRY_TOOL });
+              ui.last = "در حال ادامهٔ پاسخ…";
+              this.schedulePush();
+              continue;
+            }
+            stalls = 0;
             if (!result.toolCalls.length) {
+              result.content = partial + result.content;
               ui.status = "ok";
               ui.endedAt = Date.now();
               ui.files = [...files];
@@ -1218,6 +1262,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
               this.schedulePush();
               return { title: spec.title, ok: true, output: result.content, rounds, steps: calls, files: [...files] };
             }
+            partial = "";
             messages.push({ role: "assistant", content: result.content || null, tool_calls: result.toolCalls });
             for (const call of result.toolCalls) {
               if (signal.aborted) throw new Error("stopped");
@@ -1242,15 +1287,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
               this.schedulePush();
               messages.push({ role: "tool", tool_call_id: call.id, content: output });
             }
-            if (calls > SUBAGENT_MAX_CALLS) {
-              ui.status = "error";
-              ui.endedAt = Date.now();
-              ui.files = [...files];
-              ui.last = `به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید`;
-              ui.report = `به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید. فایل‌های تغییرکرده: ${[...files].join(", ") || "هیچ"}`;
-              this.schedulePush();
-              return { title: spec.title, ok: false, output: `این ایجنت به سقف ${fa(SUBAGENT_MAX_CALLS)} فراخوانی ابزار رسید؛ کاری که تا اینجا کرده: ${[...files].join(", ") || "بدون تغییر فایل"}.`, rounds, steps: calls, files: [...files] };
-            }
+            const signature = JSON.stringify(messages.slice(-result.toolCalls.length).map((m, j) => [result.toolCalls[j].function, m.content]));
+            repeats = signature === lastSignature ? repeats + 1 : 1;
+            lastSignature = signature;
+            if (repeats >= LOOP_LIMIT) throw new Error("ابزارها چند بار با ورودی و نتیجهٔ یکسان تکرار شدند.");
           }
         } catch (e) {
           ui.status = "error";

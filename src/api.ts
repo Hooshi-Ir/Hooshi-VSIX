@@ -7,8 +7,19 @@ const BUSY_RETRIES = 4;
 const CONNECT_ATTEMPTS = 3;
 const CONNECT_BACKOFF_MS = 700;
 /** attempts of a chat stream that failed before any text arrived (rate limit, overloaded upstream, dropped connection) */
-const STREAM_ATTEMPTS = 4;
-const STREAM_BACKOFF_MS = 1200;
+const STREAM_ATTEMPTS = 7;
+function streamDelay(attempt: number, error?: unknown): number {
+  const backoff = Math.min(30000, 1000 * 2 ** (attempt - 1));
+  const minimum = error instanceof HooshiError ? error.retryAfterMs : 0;
+  return Math.round(Math.max(minimum, backoff * (0.5 + Math.random())) + Math.random() * 500);
+}
+
+function retryAfter(res: Response): number {
+  const value = res.headers.get("Retry-After");
+  if (!value) return 0;
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, ms) : 0;
+}
 
 /** A failure worth trying again: no answer from the model yet (network, overload, rate limit). */
 function isTransient(e: unknown): boolean {
@@ -208,6 +219,7 @@ export class HooshiError extends Error {
     public readonly code?: string,
     /** "billing" → plans (account) / wallet top-up (API key); "signin" → offer sign-in; "update" → update the extension */
     public readonly action?: "billing" | "signin" | "update",
+    public readonly retryAfterMs = 0,
   ) {
     super(message);
   }
@@ -233,6 +245,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener("abort", done, { once: true });
     function done() {
       clearTimeout(t);
+      signal?.removeEventListener("abort", done);
       resolve();
     }
   });
@@ -298,7 +311,7 @@ export class HooshiClient {
         const d = describeNetworkError(e);
         this.log(`[net] ${method} ${path} failed (attempt ${attempt + 1}): ${d.code} — ${errorChain(e)}`);
         if (attempt < CONNECT_ATTEMPTS - 1) {
-          const wait = CONNECT_BACKOFF_MS * 2 ** attempt;
+          const wait = Math.round(CONNECT_BACKOFF_MS * 2 ** attempt * (0.5 + Math.random()));
           this.log(`[net] retrying ${method} ${path} in ${wait}ms`);
           await delay(wait, init.signal ?? undefined);
           if (init.signal?.aborted) throw e;
@@ -321,7 +334,7 @@ export class HooshiClient {
         return res;
       }
       if (code !== "too_many_concurrent") return res;
-      const wait = Math.min(5000, Math.max(500, Number(res.headers.get("Retry-After") ?? 2) * 1000));
+      const wait = Math.max(500, retryAfter(res) || 2000) + Math.floor(Math.random() * 500);
       this.log(`[net] ${path} busy (too_many_concurrent); retrying in ${wait}ms`);
       await delay(wait, init.signal ?? undefined);
       if (init.signal?.aborted) return res;
@@ -351,7 +364,7 @@ export class HooshiClient {
     }
     if (res.status === 403) return new HooshiError(serverMsg || "دسترسی به این مدل یا قابلیت مجاز نیست.", 403, code);
     if (res.status === 404) return new HooshiError(serverMsg || "مدل یا سرویس درخواستی پیدا نشد.", 404, code);
-    if (res.status === 429) return new HooshiError(code === "too_many_concurrent" && serverMsg ? serverMsg : "تعداد درخواست‌ها زیاد است؛ چند لحظه صبر کنید و دوباره تلاش کنید.", 429, code);
+    if (res.status === 429) return new HooshiError(code === "too_many_concurrent" && serverMsg ? serverMsg : "تعداد درخواست‌ها زیاد است؛ چند لحظه صبر کنید و دوباره تلاش کنید.", 429, code, undefined, retryAfter(res));
     if (res.status >= 500) return new HooshiError(serverMsg || "سرور هوشی یا سرویس‌دهندهٔ مدل موقتاً در دسترس نیست. کمی بعد دوباره تلاش کنید یا مدل دیگری انتخاب کنید.", res.status, code);
     return new HooshiError(serverMsg || `خطای ${res.status}`, res.status, code);
   }
@@ -423,7 +436,7 @@ export class HooshiClient {
         res = await this.request(this.chatPath(mode), { method: "POST", body: this.body(o, true), signal: o.signal, headers: { Accept: "text/event-stream", ...this.purposeHeaders(o) } });
       } catch (e) {
         if (attempt < STREAM_ATTEMPTS && isTransient(e) && !o.signal?.aborted) {
-          const wait = STREAM_BACKOFF_MS * 2 ** (attempt - 1);
+          const wait = streamDelay(attempt, e);
           this.log(`[net] chat request failed (${(e as Error).message}); retrying in ${wait}ms`);
           await delay(wait, o.signal);
           if (o.signal?.aborted) throw e;
@@ -435,7 +448,6 @@ export class HooshiClient {
       const calls = new ToolCallAccumulator();
       if (!res.body) throw new HooshiError("پاسخی از سرور دریافت نشد.", 502);
       let sawDone = false;
-      let emitted = false;
       try {
         for await (const data of readSse(res.body)) {
           if (data === "[DONE]") {
@@ -475,7 +487,6 @@ export class HooshiClient {
             delta.toolCalls = calls.size;
           }
           if (delta.content || delta.reasoning || delta.toolCalls) {
-            emitted = true;
             onDelta(delta);
           }
           if (choice.finish_reason) out.finishReason = choice.finish_reason;
@@ -483,8 +494,8 @@ export class HooshiClient {
       } catch (e) {
         if ((e as Error).name === "AbortError" || o.signal?.aborted) throw e;
         // a stream the provider cut off with nothing shown yet is simply tried again
-        if (!emitted && attempt < STREAM_ATTEMPTS && (isTransient(e) || !(e instanceof HooshiError))) {
-          const wait = STREAM_BACKOFF_MS * 2 ** (attempt - 1);
+        if (!out.content && !out.reasoning && attempt < STREAM_ATTEMPTS && isTransient(e)) {
+          const wait = streamDelay(attempt, e);
           this.log(`[net] stream failed before any content (${errorChain(e)}); retrying in ${wait}ms`);
           await delay(wait, o.signal);
           if (o.signal?.aborted) throw e;
@@ -495,7 +506,6 @@ export class HooshiClient {
           if (out.content || out.reasoning) {
             this.log(`[net] stream dropped after ${out.content.length} chars: ${errorChain(e)}`);
             out.interrupted = true;
-            out.toolCalls = calls.result();
             return out;
           }
         }
@@ -506,18 +516,20 @@ export class HooshiClient {
       out.toolCalls = calls.result();
       // a stream that closes without a finish_reason/[DONE] was cut off along the way: keep the partial answer
       if (!sawDone && !out.finishReason) {
+        out.toolCalls = [];
         if (out.content || out.reasoning) {
           this.log(`[net] stream ended unexpectedly after ${out.content.length} chars`);
           out.interrupted = true;
           return out;
         }
         if (attempt < STREAM_ATTEMPTS && !o.signal?.aborted) {
-          const wait = STREAM_BACKOFF_MS * 2 ** (attempt - 1);
+          const wait = streamDelay(attempt);
           this.log(`[net] empty stream; retrying in ${wait}ms`);
           await delay(wait, o.signal);
           if (o.signal?.aborted) throw new HooshiError("پاسخ دریافت نشد.", 0, "aborted");
           continue;
         }
+        throw new HooshiError("جریان پاسخ پیش از تکمیل قطع شد.", 502, "network");
       }
       return out;
     }

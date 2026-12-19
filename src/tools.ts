@@ -121,7 +121,7 @@ export function toolDefinitions(trusted: boolean): ToolDefinition[] {
     fn("spawn_agents", "Start several independent agents at once. Each one is a separate model conversation with its own fresh context, the same tools and the same workspace: it explores, edits and reports back on its own, without seeing this chat. Use it for work that splits into independent parts (one agent per module, per test file, per service). Give each agent a complete, self-contained task: it cannot ask questions. Returns each agent's final report.", {
       agents: {
         type: "array",
-        description: "The agents to start (1–8). They run in parallel.",
+        description: "The agents to start. They run in parallel with excess work queued.",
         items: {
           type: "object",
           properties: {
@@ -481,7 +481,6 @@ async function spawnAgents(host: ToolHost, args: Record<string, unknown>): Promi
     })
     .filter((a) => a.task);
   if (!specs.length) throw new ToolError("No agent has a task. Give each agent a `task`.");
-  if (specs.length > 8) throw new ToolError(`Too many agents (${specs.length}); start at most 8.`);
   const results = await host.spawnAgents(specs, host.signal);
   const ok = results.every((r) => r.ok);
   const body = results
