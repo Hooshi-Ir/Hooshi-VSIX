@@ -29,6 +29,16 @@ import { agentSystemPrompt, codeBlockFor, fence, relPath, subagentSystemPrompt, 
 import { FromWebview, PERMISSION_MODES, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep, UiUpdateInfo } from "./protocol";
 import { parseArgs } from "./toolCalls";
 import { checkLatestRelease, isTrustedDownloadUrl, ReleaseCandidate } from "./updater";
+import {
+  BridgedImageMeta,
+  chunkImagesForVision,
+  formatBridgedImagesBlock,
+  imageDimensions,
+  isBrokenVisionReply,
+  needsProactiveVisionBridge,
+  pickVisionHelperModels,
+  VISION_BRIDGE_SYSTEM_PROMPT,
+} from "./visionBridge";
 import { AgentResult, AgentSpec, ApprovalRequest, EditReview, isWriteTool, runTool, summarizeArgs, ToolHost, toolDefinitions } from "./tools";
 
 const STORE_KEY = "hooshi.conversations";
@@ -36,7 +46,8 @@ const CURRENT_KEY = "hooshi.currentConversation";
 const EFFORT_KEY = "hooshi.effort";
 const MODE_KEY = "hooshi.permissionMode";
 const DISMISSED_UPDATE_KEY = "hooshi.dismissedUpdateVersion";
-const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1000;
+const UPDATE_FOCUS_THROTTLE_MS = 2 * 60 * 1000;
 const MAX_CONVERSATIONS = 30;
 const MAX_ATTACH_BYTES = 200_000;
 const MAX_STORED_API_CONTENT = 120_000;
@@ -78,6 +89,8 @@ interface StoredMessage extends UiMessage {
   apiContent?: string;
   /** uri strings of the images attached to this user message (sent as data: URLs, never as text) */
   images?: string[];
+  /** cached multimodal visual inspection for CLI-relayed models whose upstream replaces raw images with `[Attached Image]` */
+  imageSummary?: string;
   /** agent round: tool calls the model made and their results (by call id) */
   toolCalls?: ToolCall[];
   toolResults?: Record<string, string>;
@@ -175,6 +188,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   private updateInstalling = false;
   private updateNotifiedInHost = false;
   private updateChecking?: Promise<void>;
+  private lastUpdateCheckAt = 0;
+  private readonly imageDims = new Map<string, { width: number; height: number }>();
+  private readonly bridgedProviders = new Set<string>(["anthropic"]);
   private readonly updateEmitter = new vscode.EventEmitter<void>();
   readonly onDidChangeUpdate = this.updateEmitter.event;
   /** pending approvals of tool steps, by step id */
@@ -208,6 +224,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       vscode.workspace.onDidGrantWorkspaceTrust(() => void this.pushState()),
       vscode.workspace.onDidChangeWorkspaceFolders(() => void this.pushState()),
       vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration("hooshi") && void this.pushState()),
+      ...(typeof vscode.window.onDidChangeWindowState === "function"
+        ? [vscode.window.onDidChangeWindowState((s) => s.focused && this.maybeCheckForUpdates())]
+        : []),
     );
   }
 
@@ -216,6 +235,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
     const host = this.attach(view.webview, "view");
+    view.onDidChangeVisibility?.(() => {
+      if (view.visible) this.maybeCheckForUpdates();
+    });
     view.onDidDispose(() => {
       this.hosts.delete(host);
       if (this.view === view) this.view = undefined;
@@ -242,6 +264,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     this.panel = panel;
     panel.iconPath = vscode.Uri.joinPath(this.ctx.extensionUri, "media", "icon.png");
     const host = this.attach(panel.webview, "panel");
+    panel.onDidChangeViewState?.((e) => {
+      if (e.webviewPanel.visible) this.maybeCheckForUpdates();
+    });
     panel.onDidDispose(() => {
       this.hosts.delete(host);
       if (this.panel === panel) this.panel = undefined;
@@ -323,7 +348,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       accountDetail: this.models.account?.detail ?? this.models.accountError,
       lowBalance: this.models.account?.low,
       conversationId: this.conversation.id,
-      messages: this.conversation.messages.map(({ apiContent: _a, toolCalls: _c, toolResults: _r, images, ...m }) => ({
+      messages: this.conversation.messages.map(({ apiContent: _a, toolCalls: _c, toolResults: _r, imageSummary: _s, images, ...m }) => ({
         ...m,
         ...(images?.length ? { pictures: images.map((u) => this.imageData(u)).filter((u): u is string => !!u) } : {}),
       })),
@@ -792,7 +817,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         try {
           const bytes = await this.readImageBytes(url);
           const data = bytes ? imageDataUrl(bytes) : undefined;
-          if (data) this.rememberImage(url, data);
+          if (data && bytes) {
+            this.rememberImage(url, data);
+            const dims = imageDimensions(bytes);
+            if (dims) this.imageDims?.set(url, dims);
+          }
         } catch {
           /* deleted since: imagesFor tells the model so */
         }
@@ -813,24 +842,158 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     }
   }
 
+  private localImagePath(ref: string): string | undefined {
+    const uri = imageUri(ref);
+    const p = uri.fsPath || uri.path;
+    return p && fs.existsSync(p) ? p : undefined;
+  }
+
+  /**
+   * For CLI-relayed models (`anthropic/*`, or reactively any model that saw `[Attached Image]`), inspect recent
+   * attached screenshots once via an allowed native multimodal model (`gemini/*` → `openai/*`) and cache the
+   * structured visual transcription on `m.imageSummary`.
+   */
+  private async ensureImageSummaries(
+    conv: Conversation,
+    model: string,
+    mode: "account" | "apikey",
+    signal: AbortSignal,
+    forceBridge = false,
+    excludeProvider?: string,
+  ): Promise<boolean> {
+    const provider = this.models.currentInfo()?.provider ?? (model || "").split("/")[0];
+    if (!forceBridge && !this.bridgedProviders?.has(provider) && !needsProactiveVisionBridge(model || "")) return false;
+
+    const recentIndexes = conv.messages
+      .map((m, idx) => (m.role === "user" && !m.queued && m.images?.length ? idx : -1))
+      .filter((idx) => idx >= 0)
+      .slice(-3);
+
+    const targets = recentIndexes.map((i) => conv.messages[i]).filter((m) => !m.imageSummary);
+    if (!targets.length) return true;
+
+    if (!this.models.models.length) {
+      await this.models.refresh().catch(() => undefined);
+    }
+    const helpers = pickVisionHelperModels(this.models.models, model, excludeProvider);
+    let changed = false;
+
+    for (const m of targets) {
+      if (signal.aborted) break;
+      const items = (m.images ?? [])
+        .map((ref) => ({
+          ref,
+          name: path.basename(imageUri(ref).path || ref),
+          localPath: this.localImagePath(ref),
+          dims: this.imageDims?.get(ref),
+          dataUrl: this.imageData(ref) ?? "",
+        }))
+        .filter((x) => !!x.dataUrl);
+      if (!items.length) continue;
+
+      const metas: BridgedImageMeta[] = items.map(({ name, localPath, dims }) => ({ name, localPath, dims }));
+      let analysis: string | undefined;
+
+      if (helpers.length) {
+        const statusDisp = vscode.window?.setStatusBarMessage?.(`$(eye) هوشی: در حال تحلیل ${fa(items.length)} تصویر پیوست‌شده…`);
+        try {
+          const batches = chunkImagesForVision(items);
+          for (const helper of helpers) {
+            if (signal.aborted) break;
+            try {
+              const parts: string[] = [];
+              let offset = 0;
+              let broken = false;
+              for (const batch of batches) {
+                const batchLabels = batch.map((b, idx) => `Image ${offset + idx + 1} (${b.name})`).join(", ");
+                const promptText = [
+                  `Attached in this batch: ${batchLabels}.`,
+                  `User's message / question: ${m.content || "Inspect all attached screenshots thoroughly."}`,
+                  `Transcribe every visible text, UI state, table row, URL, container/service status, log line, and warning/error in each image.`,
+                ].join("\n");
+                let text = "";
+                const res = await this.auth.client.chatStream(
+                  mode,
+                  {
+                    model: helper.id,
+                    messages: [
+                      { role: "system", content: VISION_BRIDGE_SYSTEM_PROMPT },
+                      { role: "user", content: promptText, images: batch.map((b) => b.dataUrl) },
+                    ],
+                    maxTokens: 4096,
+                    temperature: 0.1,
+                    reasoningEffort: helper.capabilities.includes("reasoning") ? "low" : undefined,
+                    signal,
+                  },
+                  (d) => {
+                    if (d.content) text += d.content;
+                  },
+                );
+                this.addCost(res.meta);
+                const finalOut = (res.content || text).trim();
+                if (isBrokenVisionReply(finalOut)) {
+                  broken = true;
+                  this.log.appendLine(`[vision-bridge] helper ${helper.id} could not view raw image bytes; trying next helper`);
+                  break;
+                }
+                parts.push(finalOut);
+                offset += batch.length;
+              }
+              if (!broken && parts.length) {
+                analysis = parts.join("\n\n---\n\n");
+                this.log.appendLine(`[vision-bridge] inspected ${items.length} image(s) via ${helper.id} (${analysis.length} chars)`);
+                break;
+              }
+            } catch (err) {
+              if ((err as Error).name === "AbortError" || signal.aborted) throw err;
+              this.log.appendLine(`[vision-bridge] helper ${helper.id} failed: ${(err as Error).message}`);
+            }
+          }
+        } finally {
+          statusDisp?.dispose();
+        }
+      }
+
+      if (analysis && analysis.trim()) {
+        m.imageSummary = formatBridgedImagesBlock(metas, analysis);
+        changed = true;
+      }
+    }
+
+    if (changed) await this.save(conv);
+    return changed;
+  }
+
+  private fallbackImageManifest(m: StoredMessage): string {
+    const metas: BridgedImageMeta[] = (m.images ?? []).map((ref) => ({
+      name: path.basename(imageUri(ref).path || ref),
+      localPath: this.localImagePath(ref),
+      dims: this.imageDims?.get(ref),
+    }));
+    return formatBridgedImagesBlock(metas);
+  }
+
   /**
    * data: URLs of a user message's images for a vision model; for non-vision models a note replaces them.
    * `keepBytes`: older image turns (>3 image turns back) send a lightweight placeholder instead of re-uploading
    * megabytes of stale base64 PNGs on every subsequent tool step.
    */
-  private imagesFor(m: StoredMessage, keepBytes = true): { images?: string[]; content?: string } {
+  private imagesFor(m: StoredMessage, keepBytes = true, preferBridged = false): { images?: string[]; content?: string } {
     if (!m.images?.length) return {};
     const names = m.images.map((u) => path.basename(imageUri(u).path || u)).join(", ");
     if (!keepBytes) {
-      return { content: `${m.apiContent ?? m.content}\n\n[Earlier attached image(s): ${names}]` };
+      return { content: m.imageSummary ? `${m.apiContent ?? m.content}\n\n${m.imageSummary}` : `${m.apiContent ?? m.content}\n\n[Earlier attached image(s): ${names}]` };
+    }
+    if (preferBridged) {
+      return { content: `${m.apiContent ?? m.content}\n\n${m.imageSummary ?? this.fallbackImageManifest(m)}` };
     }
     const urls = m.images.map((u) => this.imageData(u)).filter((u): u is string => !!u);
     const info = this.models.currentInfo();
     if (info && !info.capabilities.includes("vision")) {
-      return { content: `${m.apiContent ?? m.content}\n\n[${m.images.length} image(s) attached (${names}) — this model cannot see images; tell the user to pick a vision model to analyse them.]` };
+      return { content: m.imageSummary ? `${m.apiContent ?? m.content}\n\n${m.imageSummary}` : `${m.apiContent ?? m.content}\n\n[${m.images.length} image(s) attached (${names}) — this model cannot see images; tell the user to pick a vision model to analyse them.]` };
     }
     // a picture whose file is gone: tell the model instead of silently pretending the user sent nothing
-    if (!urls.length) return { content: `${m.apiContent ?? m.content}\n\n[${names}: این تصویر دیگر در دسترس نیست.]` };
+    if (!urls.length) return { content: m.imageSummary ? `${m.apiContent ?? m.content}\n\n${m.imageSummary}` : `${m.apiContent ?? m.content}\n\n[${names}: این تصویر دیگر در دسترس نیست.]` };
     return { images: urls };
   }
 
@@ -849,6 +1012,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       .map((m, idx) => (m.role === "user" && !m.queued && m.images?.length ? idx : -1))
       .filter((idx) => idx >= 0);
     const recentImageSet = new Set(imageMsgIndexes.slice(-3));
+    const curId = this.models.current ?? "";
+    const curProvider = this.models.currentInfo()?.provider ?? curId.split("/")[0];
+    const preferBridged = Boolean(this.bridgedProviders?.has(curProvider)) || needsProactiveVisionBridge(curId);
 
     for (let idx = 0; idx < conv.messages.length; idx++) {
       const m = conv.messages[idx];
@@ -861,7 +1027,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       if (m.role === "user") {
         // typed but not sent yet: it belongs to the next request, not this one
         if (m.queued) continue;
-        groups.push({ kind: "user", msgs: [{ role: "user", content: m.apiContent ?? m.content, ...this.imagesFor(m, recentImageSet.has(idx)) }] });
+        groups.push({ kind: "user", msgs: [{ role: "user", content: m.apiContent ?? m.content, ...this.imagesFor(m, recentImageSet.has(idx), preferBridged) }] });
         continue;
       }
       const calls = m.toolCalls ?? [];
@@ -1037,6 +1203,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     await this.pushState();
 
     try {
+      await this.ensureImageSummaries(conv, model, cred.mode, signal).catch((e) => {
+        if ((e as Error).name !== "AbortError") {
+          this.log.appendLine(`[vision-bridge] pre-analysis skipped: ${(e as Error).message}`);
+        }
+      });
       const compactThreshold = () => {
         const window = info?.contextWindow || DEFAULT_CONTEXT_WINDOW;
         const maxOut = Math.min(config.maxTokens(), info?.maxOutput || config.maxTokens());
@@ -1077,6 +1248,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         let result: ChatResult | undefined;
         let stalls = 0;
         let partial = "";
+        let visionRetried = false;
         for (;;) {
           try {
             result = await this.auth.client.chatStream(
@@ -1108,6 +1280,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
             totals.currency = result.meta.currency ?? totals.currency;
           }
           this.addCost(result.meta);
+          // Reactive vision auto-recovery: if an upstream relay stripped raw images into `[Attached Image]`,
+          // run the multimodal vision bridge right away and re-answer transparently in the same turn.
+          const hasUnbridgedImages = conv.messages.some((m) => m.role === "user" && !m.queued && m.images?.length && !m.imageSummary);
+          if (rounds === 0 && !visionRetried && hasUnbridgedImages && !result.toolCalls.length && /\[Attached Image\]/i.test(result.content) && !signal.aborted) {
+            visionRetried = true;
+            const curProvider = info?.provider ?? model.split("/")[0];
+            this.bridgedProviders.add(curProvider);
+            const bridged = await this.ensureImageSummaries(conv, model, cred.mode, signal, true, curProvider).catch(() => false);
+            if (bridged) {
+              r.content = "";
+              r.reasoning = undefined;
+              outgoing.splice(0, outgoing.length, ...this.buildMessages(agent, conv, dropped));
+              if (conv.id === this.conversation.id) await this.pushState();
+              continue;
+            }
+          }
           // the answer was cut off (output token cap, or the connection dropped mid-reply): continue it seamlessly.
           // a dropped stream's half-streamed tool calls are never run — the continuation asks for them again
           const cutOff = (result.finishReason === "length" || result.finishReason === "interrupted" || result.interrupted) && !signal.aborted;
@@ -1795,9 +1983,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     await this.pushState();
   }
 
+  private maybeCheckForUpdates(): void {
+    if (this.availableUpdate || this.updateChecking) return;
+    if (Date.now() - this.lastUpdateCheckAt < UPDATE_FOCUS_THROTTLE_MS) return;
+    void this.checkForUpdates(false);
+  }
+
   /** Background or manual check against Hooshi API, Open VSX and GitHub Releases. */
   async checkForUpdates(interactive = false): Promise<void> {
     if (this.updateChecking && !interactive) return this.updateChecking;
+    this.lastUpdateCheckAt = Date.now();
     const run = async () => {
       try {
         const latest = await checkLatestRelease({

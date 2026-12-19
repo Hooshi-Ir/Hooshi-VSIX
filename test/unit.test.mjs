@@ -890,3 +890,102 @@ test("v1.0.2: vscode-userdata:/ single-slash image URIs load properly after relo
     try { fs.unlinkSync(tmpPng); } catch { /* ignore */ }
   }
 });
+
+// ------------------------------------------------------------------ v1.0.3 multimodal vision bridge for [Attached Image] relays
+
+test("v1.0.3: visionBridge selects best Gemini/OpenAI helpers, parses PNG dimensions, and bridges Claude [Attached Image] turns", async () => {
+  const vb = require("../out-test/visionBridge.js");
+  const { ChatViewProvider } = require("../out-test/chatView.js");
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+
+  // 1. Proactive model check & broken reply detection
+  assert.equal(vb.needsProactiveVisionBridge("anthropic/claude-opus-5-5"), true);
+  assert.equal(vb.needsProactiveVisionBridge("gemini/gemini-3.8-flash"), false);
+  assert.equal(vb.isBrokenVisionReply("نه، فقط متن `[Attached Image]` را می‌بینم"), true);
+  assert.equal(vb.isBrokenVisionReply("در اسکرین‌شات اول تب Domains در Dokploy دیده می‌شود که hooshi.ai روی پورت 3000 فعال است."), false);
+
+  // 2. Helper selection prefers allowed Gemini Flash first, then OpenAI fallback, excluding Anthropic
+  const catalog = [
+    { id: "anthropic/claude-opus-5-5", name: "Claude Opus 5.5", provider: "anthropic", allowed: true, capabilities: ["tools", "vision", "reasoning"] },
+    { id: "gemini/gemini-4-neon", name: "Gemini 4 Neon", provider: "gemini", allowed: true, capabilities: ["tools", "vision", "reasoning"] },
+    { id: "gemini/gemini-3.8-flash", name: "Gemini 3.8 Flash", provider: "gemini", allowed: true, capabilities: ["tools", "vision", "reasoning"] },
+    { id: "openai/gpt-6.1-terra", name: "GPT 6.1 Terra", provider: "openai", allowed: true, capabilities: ["tools", "vision", "reasoning"] },
+    { id: "gemini/gemini-3.6-flash", name: "Gemini 3.6 Flash", provider: "gemini", allowed: false, capabilities: ["tools", "vision"] },
+  ];
+  const helpers = vb.pickVisionHelperModels(catalog, "anthropic/claude-opus-5-5");
+  assert.equal(helpers[0].id, "gemini/gemini-3.8-flash");
+  assert.equal(helpers[1].id, "openai/gpt-6.1-terra");
+  assert.ok(helpers.every((h) => h.provider !== "anthropic" && h.allowed));
+
+  // 3. PNG dimension parsing + end-to-end ensureImageSummaries + buildMessages for anthropic/claude-opus-5-5
+  const tmpPng = path.join(os.tmpdir(), `hooshi-bridge-${Date.now()}.png`);
+  // 1x1 PNG
+  const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+  assert.deepEqual(vb.imageDimensions(pngBytes), { width: 1, height: 1 });
+  fs.writeFileSync(tmpPng, pngBytes);
+
+  try {
+    const calls = [];
+    const view = Object.create(ChatViewProvider.prototype);
+    Object.assign(view, {
+      imageUrls: new Map(),
+      imageDims: new Map(),
+      bridgedProviders: new Set(["anthropic"]),
+      session: { cost: 0, currency: "", requests: 0 },
+      log: { appendLine: () => {} },
+      ctx: { globalState: { get: () => "manual" }, workspaceState: { get: () => [], update: async () => {} } },
+      auth: {
+        client: {
+          chatStream: async (_mode, opts, onDelta) => {
+            calls.push({ model: opts.model, hasImages: Boolean(opts.messages.at(-1)?.images?.length) });
+            const txt = "Image 1 (Dokploy Domains): hooshi.ai -> hooshi-frontend:3000 (HTTPS Ready), api.hooshi.ai -> hooshi-backend:8080 (HTTPS Ready).";
+            onDelta({ content: txt });
+            return { content: txt, reasoning: "", toolCalls: [] };
+          },
+        },
+      },
+      models: {
+        current: "anthropic/claude-opus-5-5",
+        models: catalog,
+        currentInfo: () => catalog[0],
+        refresh: async () => {},
+        updateFromMeta: () => {},
+      },
+      roots: () => [{ name: "hooshi", fsPath: "/tmp/hooshi" }],
+      save: async () => {},
+      addCost: () => {},
+    });
+
+    const conv = {
+      id: "c_bridge",
+      title: "dokploy",
+      createdAt: 0,
+      updatedAt: 0,
+      messages: [
+        { role: "user", content: "این اسکرین شات رو میتونی ببینی ؟", images: [`vscode-userdata:${tmpPng}`] },
+      ],
+    };
+
+    await view.warmImages(conv);
+    const bridged = await view.ensureImageSummaries(conv, "anthropic/claude-opus-5-5", "account", new AbortController().signal);
+    assert.equal(bridged, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].model, "gemini/gemini-3.8-flash", "must inspect screenshot via Gemini Flash");
+    assert.equal(calls[0].hasImages, true, "vision helper must receive raw base64 image");
+
+    const outgoing = view.buildMessages(true, conv);
+    assert.equal(outgoing[1].role, "user");
+    assert.equal(outgoing[1].images, undefined, "Claude must receive clean bridged text rather than dead base64 stripped by relay");
+    assert.ok(outgoing[1].content.includes("<attached_images count=\"1\">"));
+    assert.ok(outgoing[1].content.includes("hooshi-frontend:3000"), "Claude receives full transcribed visual details");
+    assert.ok(outgoing[1].content.includes(tmpPng), "Claude also receives local file path on disk");
+
+    // Second turn reuses cached imageSummary without calling the vision helper again
+    await view.ensureImageSummaries(conv, "anthropic/claude-opus-5-5", "account", new AbortController().signal);
+    assert.equal(calls.length, 1, "must reuse cached imageSummary on subsequent turns");
+  } finally {
+    try { fs.unlinkSync(tmpPng); } catch { /* ignore */ }
+  }
+});
