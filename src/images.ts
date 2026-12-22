@@ -1,4 +1,8 @@
-// Image sniffing for attachments (no vscode dependency, unit-tested in test/).
+// Image sniffing and safety checks for attachments (no vscode dependency, unit-tested in test/).
+
+export const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB raw input cap
+export const MAX_IMAGE_DIM = 8192;
+export const MAX_IMAGE_PIXELS = 32_000_000; // 32 megapixels (blocks pixel-flood bombs)
 
 /** Image type from the file's first bytes; undefined when it is not an image the vision APIs take. */
 export function sniffImage(b: Uint8Array): string | undefined {
@@ -10,8 +14,21 @@ export function sniffImage(b: Uint8Array): string | undefined {
   return undefined;
 }
 
+/** False when image header dimensions exceed safe anti-pixel-bomb limits. */
+export function isSafeImageDimensions(dims?: { width: number; height: number }): boolean {
+  if (!dims) return true;
+  return (
+    dims.width > 0 &&
+    dims.height > 0 &&
+    dims.width <= MAX_IMAGE_DIM &&
+    dims.height <= MAX_IMAGE_DIM &&
+    dims.width * dims.height <= MAX_IMAGE_PIXELS
+  );
+}
+
 /** data: URL of image bytes, or undefined for anything that is not an image the vision APIs take. */
 export function imageDataUrl(bytes: Uint8Array): string | undefined {
+  if (bytes.length > MAX_IMAGE_BYTES) return undefined;
   const kind = sniffImage(bytes);
   return kind ? `data:image/${kind};base64,${Buffer.from(bytes).toString("base64")}` : undefined;
 }

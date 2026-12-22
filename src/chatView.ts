@@ -22,9 +22,20 @@ import {
   reasoningEffortParam,
 } from "./context";
 import { DiffManager } from "./diff";
-import { imageDataUrl, splitLegacyImages } from "./images";
+import {
+  detectOfficeKind,
+  extractOfficeDocument,
+  formatUntrustedDocument,
+  isBinaryBytes,
+  MAX_DOC_BYTES,
+  sniffPdf,
+  sniffSvg,
+  stripLegacyBinaryContext,
+} from "./documents";
+import { imageDataUrl, isSafeImageDimensions, MAX_IMAGE_BYTES, sniffImage, splitLegacyImages } from "./images";
 import { ModelStore, PROVIDER_NAMES, showHooshiError } from "./models";
 import { WorkspaceRoot } from "./pathGuard";
+import { extractPdfDocument } from "./pdf";
 import { agentSystemPrompt, codeBlockFor, fence, relPath, subagentSystemPrompt, systemPrompt } from "./prompts";
 import { FromWebview, PERMISSION_MODES, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep, UiUpdateInfo } from "./protocol";
 import { parseArgs } from "./toolCalls";
@@ -56,8 +67,10 @@ const KEEP_VERBATIM = 4;
 const LOOP_LIMIT = 6;
 /** files named like this are checked for image bytes whatever their size */
 const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
-/** an unnamed attachment up to this size is sniffed for image bytes too (a pasted screenshot has no proper name) */
-const MAX_SNIFF_BYTES = 2_000_000;
+/** maximum pages rendered visually to JPEG for scanned / broken-font PDFs */
+const MAX_SCANNED_PDF_PAGES = 10;
+/** timeout waiting for webview canvas rendering of a scanned PDF */
+const PDF_RENDER_TIMEOUT_MS = 35_000;
 /** the API rejects a longer message list (config('hooshi.ide.max_messages') = 600); leave headroom */
 const MAX_REQUEST_MESSAGES = 500;
 /** in-flight sub-agent requests: the whole batch of 8 runs at once (the server allows far more per account) */
@@ -107,18 +120,35 @@ interface Conversation {
 }
 
 /**
- * Conversations stored before images were sent as image parts carry the PNG bytes as text in `apiContent`.
- * Repair them once: the bytes are dropped and the message points at its image file instead.
+ * Conversations stored before images/PDFs were handled properly carry raw PNG or `%PDF-` bytes as text in `apiContent`.
+ * Repair them once: raw PNG bytes become image URIs and raw `%PDF-` dumps are stripped so bloated chats recover.
  */
 function migrateImages(c: Conversation, pasted: string): Conversation {
   let changed = false;
   const messages = c.messages.map((m) => {
     const split = splitLegacyImages(m, (p) => (fs.existsSync(p) ? p : fs.existsSync(`${pasted}/${path.basename(p)}`) ? `${pasted}/${path.basename(p)}` : undefined));
-    if (!split) return m;
-    changed = true;
-    return { ...m, apiContent: split.apiContent, images: split.images.map((f) => vscode.Uri.file(f).toString()) };
+    if (split) {
+      changed = true;
+      return { ...m, apiContent: split.apiContent, images: split.images.map((f) => vscode.Uri.file(f).toString()) };
+    }
+    const stripped = stripLegacyBinaryContext(m.apiContent, m.content);
+    if (stripped && stripped !== m.apiContent) {
+      changed = true;
+      return { ...m, apiContent: stripped };
+    }
+    return m;
   });
   return changed ? { ...c, messages } : c;
+}
+
+function attachmentKind(uri: vscode.Uri): "image" | "pdf" | "docx" | "xlsx" | "pptx" | "file" {
+  const name = (uri.path || uri.fsPath).toLowerCase();
+  if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(name)) return "image";
+  if (/\.pdf$/i.test(name)) return "pdf";
+  if (/\.docx$/i.test(name)) return "docx";
+  if (/\.xlsx$/i.test(name)) return "xlsx";
+  if (/\.pptx$/i.test(name)) return "pptx";
+  return "file";
 }
 
 /**
@@ -190,6 +220,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
   private updateChecking?: Promise<void>;
   private lastUpdateCheckAt = 0;
   private readonly imageDims = new Map<string, { width: number; height: number }>();
+  private readonly docCache = new Map<string, { ok: boolean; kind: string; text?: string; pages?: number; extractedPages?: string; truncated?: boolean; needsVisualFallback?: boolean; error?: string }>();
+  private readonly imageInspectionCache = new Map<string, string>();
+  private readonly pdfRenderWaiters = new Map<string, { resolve: (r: { pages: { page: number; dataUrl: string }[]; error?: string }) => void; timer: NodeJS.Timeout }>();
+  private readonly imageNormalizeWaiters = new Map<string, { resolve: (dataUrl: string | undefined) => void; timer: NodeJS.Timeout }>();
   private readonly bridgedProviders = new Set<string>(["anthropic"]);
   private readonly updateEmitter = new vscode.EventEmitter<void>();
   readonly onDidChangeUpdate = this.updateEmitter.event;
@@ -353,7 +387,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         ...(images?.length ? { pictures: images.map((u) => this.imageData(u)).filter((u): u is string => !!u) } : {}),
       })),
       busy: !!this.abort,
-      attachments: this.attachments.map((u) => ({ label: u.path.split("/").pop() ?? u.path, path: relPath(u) })),
+      attachments: this.attachments.map((u) => ({ label: u.path.split("/").pop() ?? u.path, path: relPath(u), kind: attachmentKind(u) })),
       includeEditor: this.includeEditor,
       editorLabel: this.editorLabel(),
       history: this.conversations()
@@ -447,12 +481,99 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     await vscode.workspace.fs.createDirectory(dir);
     const uris: vscode.Uri[] = [];
     for (const f of files.slice(0, 10)) {
+      const buf = Buffer.from(f.data, "base64");
+      if (sniffSvg(f.name || "", buf) || /^image\/svg/i.test(f.mime || "")) {
+        this.notifyAttachWarning("فایل SVG به دلایل امنیتی پذیرفته نمی‌شود.");
+        continue;
+      }
+      if (buf.length > MAX_DOC_BYTES) {
+        this.notifyAttachWarning(`حجم فایل «${f.name || "پیوست"}» بیشتر از سقف مجاز (${fa(Math.round(MAX_DOC_BYTES / (1024 * 1024)))} مگابایت) است.`);
+        continue;
+      }
       const name = `${Date.now().toString(36)}-${(f.name || "file").replace(/[^\w.\-]+/g, "_").slice(-80)}`;
       const uri = vscode.Uri.joinPath(dir, name);
-      await vscode.workspace.fs.writeFile(uri, Buffer.from(f.data, "base64"));
+      await vscode.workspace.fs.writeFile(uri, buf);
       uris.push(uri);
     }
     if (uris.length) await this.attachUris(uris);
+  }
+
+  /** Files dragged from VS Code Explorer (`text/uri-list`): strictly validate scheme and regular file status. */
+  private async attachDroppedUris(rawUris: string[]): Promise<void> {
+    const accepted: vscode.Uri[] = [];
+    for (const raw of rawUris.slice(0, 10)) {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      let uri: vscode.Uri;
+      try {
+        uri = /^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(trimmed) ? vscode.Uri.parse(trimmed) : vscode.Uri.file(trimmed);
+      } catch {
+        continue;
+      }
+      // Security: ONLY allow local/workspace file schemes — never http/https/command/javascript
+      if (uri.scheme !== "file" && uri.scheme !== "vscode-remote") continue;
+      try {
+        const st = await vscode.workspace.fs.stat(uri);
+        if ((st.type & vscode.FileType.File) !== 0) accepted.push(uri);
+      } catch {
+        /* missing or unreadable */
+      }
+    }
+    if (accepted.length) await this.attachUris(accepted);
+  }
+
+  private notifyAttachWarning(text: string): void {
+    this.post({ type: "toast", level: "warn", text });
+    void vscode.window.setStatusBarMessage(`$(warning) هوشی: ${text}`, 7000);
+  }
+
+  /** Ask an open Chromium webview to safely render a scanned PDF's pages to compressed JPEG images. */
+  private async renderPdfInWebview(name: string, bytes: Uint8Array, maxPages = MAX_SCANNED_PDF_PAGES): Promise<{ page: number; dataUrl: string }[]> {
+    const host = this.readyHosts()[0];
+    if (!host) return [];
+    const requestId = crypto.randomUUID();
+    const data = Buffer.from(bytes).toString("base64");
+    const statusDisp = vscode.window?.setStatusBarMessage?.(`$(file-pdf) هوشی: در حال آماده‌سازی تصویری صفحات «${name}»…`);
+    try {
+      const res = await new Promise<{ pages: { page: number; dataUrl: string }[]; error?: string }>((resolve) => {
+        const timer = setTimeout(() => {
+          this.pdfRenderWaiters.delete(requestId);
+          resolve({ pages: [], error: "timeout" });
+        }, PDF_RENDER_TIMEOUT_MS);
+        this.pdfRenderWaiters.set(requestId, { resolve, timer });
+        void host.webview.postMessage({ type: "renderPdf", requestId, name, data, maxPages } satisfies ToWebview);
+      });
+      if (res.error) this.log.appendLine(`[pdf] webview render warning for ${name}: ${res.error}`);
+      return res.pages.filter((p) => typeof p.dataUrl === "string" && p.dataUrl.startsWith("data:image/"));
+    } finally {
+      statusDisp?.dispose();
+    }
+  }
+
+  /** Ask an open Chromium webview to downscale/re-encode oversized (>1.4MB) or BMP/TIFF/AVIF images from disk. */
+  private async normalizeImageInWebview(name: string, bytes: Uint8Array): Promise<string | undefined> {
+    const host = this.readyHosts()[0];
+    if (!host) return undefined;
+    const ext = (name.split(".").pop() ?? "").toLowerCase();
+    const mime =
+      ext === "png" ? "image/png" :
+      ext === "jpg" || ext === "jpeg" ? "image/jpeg" :
+      ext === "webp" ? "image/webp" :
+      ext === "gif" ? "image/gif" :
+      ext === "bmp" ? "image/bmp" :
+      ext === "avif" ? "image/avif" :
+      ext === "tif" || ext === "tiff" ? "image/tiff" :
+      "application/octet-stream";
+    const requestId = crypto.randomUUID();
+    const data = Buffer.from(bytes).toString("base64");
+    return new Promise<string | undefined>((resolve) => {
+      const timer = setTimeout(() => {
+        this.imageNormalizeWaiters.delete(requestId);
+        resolve(undefined);
+      }, 15_000);
+      this.imageNormalizeWaiters.set(requestId, { resolve, timer });
+      void host.webview.postMessage({ type: "normalizeImage", requestId, name, mime, data } satisfies ToWebview);
+    });
   }
 
   /** Show a conversation (from the task bar or an approval notification) without stopping its run. */
@@ -589,6 +710,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         return this.send("طرح بالا را اجرا کن.", { skipEditor: true });
       case "pasteFiles":
         return this.attachPasted(m.files);
+      case "attachUris":
+        return this.attachDroppedUris(m.uris);
+      case "pdfRendered": {
+        const w = this.pdfRenderWaiters.get(m.requestId);
+        if (w) {
+          clearTimeout(w.timer);
+          this.pdfRenderWaiters.delete(m.requestId);
+          w.resolve({ pages: m.pages ?? [], error: m.error });
+        }
+        return;
+      }
+      case "imageNormalized": {
+        const w = this.imageNormalizeWaiters.get(m.requestId);
+        if (w) {
+          clearTimeout(w.timer);
+          this.imageNormalizeWaiters.delete(m.requestId);
+          w.resolve(typeof m.dataUrl === "string" && m.dataUrl.startsWith("data:image/") ? m.dataUrl : undefined);
+        }
+        return;
+      }
+      case "fileRejected":
+        this.notifyAttachWarning(m.reason);
+        return;
       case "attachFromDisk": {
         const picked = await vscode.window.showOpenDialog({ canSelectMany: true, title: "پیوست فایل به گفتگو" });
         if (picked) await this.attachUris(picked);
@@ -754,6 +898,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
 
   private async send(text: string, opts: { apiText?: string; contextLabels?: string[]; skipEditor?: boolean } = {}): Promise<void> {
     text = text.trim();
+    // Allow sending when the user attached a file/image without typing text
+    if (!text && this.attachments.length > 0) {
+      text = "محتوای فایل یا تصویر پیوست‌شده را بررسی کن.";
+    }
     // one run per conversation: a message sent while the agent is working joins the conversation once the
     // current step finishes (holdMessage/drainQueue) instead of being silently dropped
     if (!text) return;
@@ -816,10 +964,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         if (this.imageUrls.has(url)) continue;
         try {
           const bytes = await this.readImageBytes(url);
-          const data = bytes ? imageDataUrl(bytes) : undefined;
+          const dims = bytes ? imageDimensions(bytes) : undefined;
+          const data = bytes && isSafeImageDimensions(dims) ? imageDataUrl(bytes) : undefined;
           if (data && bytes) {
             this.rememberImage(url, data);
-            const dims = imageDimensions(bytes);
             if (dims) this.imageDims?.set(url, dims);
           }
         } catch {
@@ -964,15 +1112,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     return changed;
   }
 
-  private fallbackImageManifest(m: StoredMessage): string {
-    const metas: BridgedImageMeta[] = (m.images ?? []).map((ref) => ({
-      name: path.basename(imageUri(ref).path || ref),
-      localPath: this.localImagePath(ref),
-      dims: this.imageDims?.get(ref),
-    }));
-    return formatBridgedImagesBlock(metas);
-  }
-
   /**
    * data: URLs of a user message's images for a vision model; for non-vision models a note replaces them.
    * `keepBytes`: older image turns (>3 image turns back) send a lightweight placeholder instead of re-uploading
@@ -984,8 +1123,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     if (!keepBytes) {
       return { content: m.imageSummary ? `${m.apiContent ?? m.content}\n\n${m.imageSummary}` : `${m.apiContent ?? m.content}\n\n[Earlier attached image(s): ${names}]` };
     }
-    if (preferBridged) {
-      return { content: `${m.apiContent ?? m.content}\n\n${m.imageSummary ?? this.fallbackImageManifest(m)}` };
+    // Only swap raw `images` out for bridged text when we ACTUALLY have a verified `imageSummary`.
+    // If client-side bridging failed or was skipped, keep sending raw `image_url` so the server's
+    // VisionBridge (with system-level native fallback & Redis cache) can inspect the image reliably!
+    if (preferBridged && m.imageSummary) {
+      return { content: `${m.apiContent ?? m.content}\n\n${m.imageSummary}` };
     }
     const urls = m.images.map((u) => this.imageData(u)).filter((u): u is string => !!u);
     const info = this.models.currentInfo();
@@ -1280,10 +1422,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
             totals.currency = result.meta.currency ?? totals.currency;
           }
           this.addCost(result.meta);
-          // Reactive vision auto-recovery: if an upstream relay stripped raw images into `[Attached Image]`,
-          // run the multimodal vision bridge right away and re-answer transparently in the same turn.
+          // Reactive vision auto-recovery: if an upstream relay stripped raw images into `[Attached Image]`
+          // or replied in Persian/English that it cannot see/read the image, run the multimodal vision bridge
+          // right away (preferring a different native provider like Gemini) and re-answer in the same turn.
           const hasUnbridgedImages = conv.messages.some((m) => m.role === "user" && !m.queued && m.images?.length && !m.imageSummary);
-          if (rounds === 0 && !visionRetried && hasUnbridgedImages && !result.toolCalls.length && /\[Attached Image\]/i.test(result.content) && !signal.aborted) {
+          if (rounds === 0 && !visionRetried && hasUnbridgedImages && !result.toolCalls.length && isBrokenVisionReply(result.content) && !signal.aborted) {
             visionRetried = true;
             const curProvider = info?.provider ?? model.split("/")[0];
             this.bridgedProviders.add(curProvider);
@@ -1479,8 +1622,84 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
         this.approvals.get(step.id)?.settle(accepted ? "accept" : "reject");
         return accepted;
       },
+      inspectImage: (absPath, display) => this.inspectWorkspaceImage(absPath, display, signal),
       spawnAgents: (agents, signal) => this.spawnAgents(step, agents, signal),
     };
+  }
+
+  /** Inspect an image file inside the workspace on behalf of the agent `read_file` tool via VisionBridge. */
+  private async inspectWorkspaceImage(absPath: string, display: string, signal: AbortSignal): Promise<string> {
+    const st = await fs.promises.stat(absPath).catch(() => undefined);
+    if (!st) return `Error: File not found: ${display}`;
+    if (st.size > MAX_IMAGE_BYTES) {
+      return `Error: Image ${display} is larger than the ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))} MB limit.`;
+    }
+    const cacheKey = `${absPath}@${st.mtimeMs}:${st.size}`;
+    const cached = this.imageInspectionCache.get(cacheKey);
+    if (cached) return cached;
+
+    const bytes = await fs.promises.readFile(absPath);
+    if (sniffSvg(display, bytes)) return "Error: SVG files are blocked for security reasons.";
+    const dims = imageDimensions(bytes);
+    if (!isSafeImageDimensions(dims)) return `Error: Image ${display} dimensions exceed safe limits.`;
+    const dataUrl = imageDataUrl(bytes);
+    if (!dataUrl) return `Error: ${display} is not a supported raster image (PNG/JPEG/GIF/WebP).`;
+
+    const cred = await this.auth.credential();
+    if (!cred) return "Error: Not signed in to Hooshi.";
+    if (!this.models.models.length) await this.models.refresh().catch(() => undefined);
+
+    // Prefer native Gemini vision helpers first, then any allowed vision model
+    const current = this.models.current;
+    const helpers = pickVisionHelperModels(this.models.models, current);
+    const curInfo = this.models.currentInfo();
+    if (!helpers.length && curInfo && (!curInfo.capabilities.length || curInfo.capabilities.includes("vision"))) {
+      helpers.push(curInfo);
+    }
+
+    const meta: BridgedImageMeta = { name: path.basename(display), localPath: absPath, dims };
+    for (const helper of helpers) {
+      if (signal.aborted) break;
+      try {
+        let text = "";
+        const res = await this.auth.client.chatStream(
+          cred.mode,
+          {
+            model: helper.id,
+            messages: [
+              { role: "system", content: VISION_BRIDGE_SYSTEM_PROMPT },
+              {
+                role: "user",
+                content: `Inspect image "${display}" thoroughly and transcribe ALL visible Persian and English text verbatim, plus describe layout, UI state, errors, tables, and visual details.`,
+                images: [dataUrl],
+              },
+            ],
+            maxTokens: 4096,
+            temperature: 0.1,
+            reasoningEffort: helper.capabilities.includes("reasoning") ? "low" : undefined,
+            signal,
+          },
+          (d) => {
+            if (d.content) text += d.content;
+          },
+        );
+        this.addCost(res.meta);
+        const out = (res.content || text).trim();
+        if (!isBrokenVisionReply(out)) {
+          const formatted = formatBridgedImagesBlock([meta], out);
+          if (this.imageInspectionCache.size >= 30) {
+            this.imageInspectionCache.delete(this.imageInspectionCache.keys().next().value as string);
+          }
+          this.imageInspectionCache.set(cacheKey, formatted);
+          return formatted;
+        }
+      } catch (err) {
+        if ((err as Error).name === "AbortError" || signal.aborted) throw err;
+        this.log.appendLine(`[read_file:image] helper ${helper.id} failed for ${display}: ${(err as Error).message}`);
+      }
+    }
+
+    return formatBridgedImagesBlock([meta]);
   }
 
   /**
@@ -1795,34 +2014,54 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     }
   }
 
-  /** Selection / active file + @file attachments, within MAX_ATTACH_BYTES. */
+  /** Selection / active file + @file/PDF/Office/image attachments, safely bounded and never dumping raw binary. */
   private async collectContext(skipEditor?: boolean): Promise<{ block: string; labels: string[]; images: string[] }> {
     const parts: string[] = [];
     const labels: string[] = [];
     const images: string[] = [];
-    // whatever the scheme (file:, vscode-remote:, …), an attached image is read as bytes and sent as an image part
-    const imageUrl = async (uri: vscode.Uri): Promise<string | undefined> => {
-      const key = uri.toString();
-      const cached = this.imageData(key);
-      if (cached) return cached;
-      const name = uri.path || uri.fsPath;
-      // read the bytes only when the attachment could be a picture: an image name, or a small file
-      // without an extension (a screenshot saved by a tool that forgot one)
-      const likely = IMAGE_NAME.test(name);
-      let bytes: Uint8Array;
+
+    const readAttachmentBytes = async (uri: vscode.Uri): Promise<{ bytes: Uint8Array; size: number; mtime: number } | undefined> => {
       try {
-        const { size } = await vscode.workspace.fs.stat(uri);
-        if (!likely && size > MAX_SNIFF_BYTES) return undefined;
-        bytes = await vscode.workspace.fs.readFile(uri);
+        const st = await vscode.workspace.fs.stat(uri);
+        if (st.size > MAX_DOC_BYTES) {
+          this.notifyAttachWarning(`حجم فایل «${path.basename(uri.path || uri.fsPath)}» بیشتر از سقف مجاز (${fa(Math.round(MAX_DOC_BYTES / (1024 * 1024)))} مگابایت) است.`);
+          return undefined;
+        }
+        const bytes = await vscode.workspace.fs.readFile(uri);
+        return { bytes, size: st.size, mtime: st.mtime };
       } catch {
+        const localPath = uri.fsPath || uri.path;
+        if (localPath && fs.existsSync(localPath)) {
+          const st = await fs.promises.stat(localPath);
+          if (st.size > MAX_DOC_BYTES) return undefined;
+          const bytes = await fs.promises.readFile(localPath);
+          return { bytes, size: st.size, mtime: st.mtimeMs };
+        }
         return undefined;
       }
-      // only images the vision APIs accept become image parts; everything else stays text
-      const url = imageDataUrl(bytes);
-      if (!url) return undefined;
-      this.rememberImage(key, url);
-      return url;
     };
+
+    const tryAttachImage = (uri: vscode.Uri, bytes: Uint8Array, label: string): boolean => {
+      const key = uri.toString();
+      if (!sniffImage(bytes)) return false;
+      if (bytes.length > MAX_IMAGE_BYTES) {
+        this.notifyAttachWarning(`حجم تصویر «${label}» بیش از سقف مجاز (${fa(Math.round(MAX_IMAGE_BYTES / (1024 * 1024)))} مگابایت) است.`);
+        return true;
+      }
+      const dims = imageDimensions(bytes);
+      if (!isSafeImageDimensions(dims)) {
+        this.notifyAttachWarning(`ابعاد تصویر «${label}» بیش از حد مجاز است و به دلایل امنیتی رد شد.`);
+        return true;
+      }
+      const url = this.imageData(key) ?? imageDataUrl(bytes);
+      if (!url) return false;
+      this.rememberImage(key, url);
+      if (dims) this.imageDims?.set(key, dims);
+      images.push(key);
+      labels.push(label);
+      return true;
+    };
+
     let budget = MAX_ATTACH_BYTES;
     const add = (label: string, text: string) => {
       if (budget <= 0) return;
@@ -1832,34 +2071,207 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
       labels.push(label);
     };
 
+    const handlePdfAttachment = async (uri: vscode.Uri, bytes: Uint8Array, mtime: number, label: string): Promise<void> => {
+      const cacheKey = `${uri.toString()}@${mtime}:${bytes.length}`;
+      let res = this.docCache?.get(cacheKey);
+      if (!res) {
+        const statusDisp = vscode.window?.setStatusBarMessage?.(`$(file-pdf) هوشی: در حال استخراج متن «${label}»…`);
+        try {
+          res = await extractPdfDocument(bytes);
+        } finally {
+          statusDisp?.dispose();
+        }
+        if (this.docCache) {
+          if (this.docCache.size >= 24) this.docCache.delete(this.docCache.keys().next().value as string);
+          this.docCache.set(cacheKey, res);
+        }
+      }
+
+      if (!res.ok) {
+        const err = res.error ?? "استخراج متن این فایل PDF ناموفق بود.";
+        this.notifyAttachWarning(err);
+        add(label, `[فایل PDF «${label}»: ${err}]`);
+        return;
+      }
+
+      // Scanned / image-only / broken-font Persian PDF → render pages via Chromium webview canvas and route through Vision!
+      if (res.needsVisualFallback) {
+        const rendered = await this.renderPdfInWebview(label, bytes, MAX_SCANNED_PDF_PAGES);
+        if (rendered.length) {
+          const dir = vscode.Uri.joinPath(this.ctx.globalStorageUri, "pasted");
+          await vscode.workspace.fs.createDirectory(dir).then(undefined, () => undefined);
+          for (const pageImg of rendered) {
+            const m = pageImg.dataUrl.match(/^data:image\/(png|jpeg|webp);base64,(.+)$/);
+            if (!m) continue;
+            const ext = m[1] === "jpeg" ? "jpg" : m[1];
+            const safeBase = label.replace(/\.pdf$/i, "").replace(/[^\w.\-]+/g, "_").slice(0, 48) || "pdf";
+            const pageUri = vscode.Uri.joinPath(dir, `${Date.now().toString(36)}-${safeBase}-p${pageImg.page}.${ext}`);
+            const pageBuf = Buffer.from(m[2], "base64");
+            await vscode.workspace.fs.writeFile(pageUri, pageBuf).then(undefined, () => undefined);
+            const pageKey = pageUri.toString();
+            this.rememberImage(pageKey, pageImg.dataUrl);
+            const dims = imageDimensions(pageBuf);
+            if (dims) this.imageDims?.set(pageKey, dims);
+            images.push(pageKey);
+          }
+          const pageNote = res.pages && res.pages > rendered.length
+            ? ` (نمایش تصویری ${fa(rendered.length)} صفحهٔ اول از ${fa(res.pages)} صفحه)`
+            : ` (${fa(rendered.length)} صفحهٔ تصویری)`;
+          add(
+            `${label}${pageNote}`,
+            formatUntrustedDocument({
+              name: label,
+              kind: "pdf-scanned",
+              pages: res.pages,
+              extractedPages: `1-${rendered.length}`,
+              localPath: this.localImagePath(uri.toString()),
+              text: `[این PDF اسکن‌شده/تصویری است؛ ${rendered.length} صفحهٔ آن به‌صورت تصویر پیوست شده تا متن و جزئیات بصری آن‌ها خوانده شود.]${res.text ? `\n\nمتن جزئی استخراج‌شده:\n${res.text.slice(0, 4000)}` : ""}`,
+            }),
+          );
+          return;
+        }
+      }
+
+      if (res.text) {
+        add(
+          label,
+          formatUntrustedDocument({
+            name: label,
+            kind: "pdf",
+            pages: res.pages,
+            extractedPages: res.extractedPages,
+            localPath: this.localImagePath(uri.toString()),
+            truncated: res.truncated,
+            text: res.text,
+          }),
+        );
+      } else {
+        this.notifyAttachWarning(`متنی از «${label}» استخراج نشد.`);
+        add(label, `[فایل PDF «${label}» پیوست شده اما متن قابل خواندنی در آن یافت نشد.]`);
+      }
+    };
+
+    const handleAttachment = async (uri: vscode.Uri, label: string): Promise<boolean> => {
+      const read = await readAttachmentBytes(uri);
+      if (!read) return true;
+      const { bytes, mtime } = read;
+
+      // 1. Block SVG unconditionally for security
+      if (sniffSvg(label, bytes)) {
+        this.notifyAttachWarning(`فایل «${label}» (SVG) به دلایل امنیتی پذیرفته نمی‌شود.`);
+        add(label, `[فایل «${label}» به دلیل فرمت SVG و ملاحظات امنیتی پذیرفته نشد.]`);
+        return true;
+      }
+
+      // 2. Raster images (PNG/JPEG/GIF/WebP, plus auto-resize/convert via webview for oversized >1.4MB or BMP/TIFF/AVIF)
+      const isConvertibleImg = /\.(bmp|tiff?|avif)$/i.test(label) || (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d);
+      if (sniffImage(bytes) || isConvertibleImg) {
+        if (bytes.length > MAX_IMAGE_BYTES) {
+          this.notifyAttachWarning(`حجم تصویر «${label}» بیش از سقف مجاز (${fa(Math.round(MAX_IMAGE_BYTES / (1024 * 1024)))} مگابایت) است.`);
+          return true;
+        }
+        const dims = imageDimensions(bytes);
+        if (!isSafeImageDimensions(dims)) {
+          this.notifyAttachWarning(`ابعاد تصویر «${label}» بیش از حد مجاز است و به دلایل امنیتی رد شد.`);
+          return true;
+        }
+        const needsNormalize = isConvertibleImg || bytes.length > 1_400_000 || (dims && Math.max(dims.width, dims.height) > 2048);
+        if (needsNormalize) {
+          const normalized = await this.normalizeImageInWebview(label, bytes);
+          if (normalized) {
+            const m = normalized.match(/^data:image\/(png|jpeg|webp);base64,(.+)$/);
+            if (m) {
+              const normBuf = Buffer.from(m[2], "base64");
+              const key = uri.toString();
+              this.rememberImage(key, normalized);
+              const nDims = imageDimensions(normBuf);
+              if (nDims) this.imageDims?.set(key, nDims);
+              images.push(key);
+              labels.push(label);
+              return true;
+            }
+          }
+        }
+        if (tryAttachImage(uri, bytes, label)) return true;
+      }
+
+      // 3. PDF documents (text extraction + automatic scanned-page visual fallback)
+      if (sniffPdf(bytes) || /\.pdf$/i.test(label)) {
+        await handlePdfAttachment(uri, bytes, mtime, label);
+        return true;
+      }
+
+      // 4. Office documents (.docx / .xlsx / .pptx) with security hardening
+      const office = detectOfficeKind(label, bytes);
+      if (office === "macro_office") {
+        const msg = "فایل‌های آفیس دارای ماکرو (.docm/.xlsm/.pptm) به دلایل امنیتی پذیرفته نمی‌شوند.";
+        this.notifyAttachWarning(msg);
+        add(label, `[فایل «${label}»: ${msg}]`);
+        return true;
+      }
+      if (office === "legacy_office") {
+        const msg = "فرمت قدیمی آفیس (.doc/.xls/.ppt) پشتیبانی نمی‌شود؛ لطفاً با فرمت جدید (docx/xlsx/pptx) یا PDF ذخیره کنید.";
+        this.notifyAttachWarning(msg);
+        add(label, `[فایل «${label}»: ${msg}]`);
+        return true;
+      }
+      if (office) {
+        const res = extractOfficeDocument(bytes, office);
+        if (res.ok && res.text) {
+          add(
+            label,
+            formatUntrustedDocument({
+              name: label,
+              kind: office,
+              pages: res.pages,
+              localPath: this.localImagePath(uri.toString()),
+              truncated: res.truncated,
+              text: res.text,
+            }),
+          );
+        } else {
+          const err = res.error ?? "خواندن فایل آفیس ناموفق بود.";
+          this.notifyAttachWarning(err);
+          add(label, `[فایل «${label}»: ${err}]`);
+        }
+        return true;
+      }
+
+      // 5. General binary guard — NEVER dump raw binary bytes as UTF-8 text into <context>
+      if (isBinaryBytes(bytes)) {
+        const msg = `فایل باینری «${label}» قابل خواندن به‌صورت متن نیست (فرمت‌های پشتیبانی‌شده: کد/متن، تصویر PNG/JPG/WebP/GIF، PDF، Word، Excel، PowerPoint).`;
+        this.notifyAttachWarning(msg);
+        add(label, `[${msg}]`);
+        return true;
+      }
+
+      return false;
+    };
+
     const editor = this.liveEditor();
     if (!skipEditor && this.includeEditor && editor) {
-      // an image open in the editor is attached as a picture, not as a page of binary characters
-      const image = await imageUrl(editor.document.uri);
-      if (image) {
-        images.push(editor.document.uri.toString());
-        labels.push(this.editorLabel() ?? "editor");
-      } else {
+      const edLabel = this.editorLabel() ?? "editor";
+      const edName = editor.document.uri.path || editor.document.uri.fsPath;
+      const handledSpecial = IMAGE_NAME.test(edName) || /\.pdf$/i.test(edName) ? await handleAttachment(editor.document.uri, edLabel) : false;
+      if (!handledSpecial) {
         const sel = editor.selection;
-        add(this.editorLabel() ?? "editor", codeBlockFor(editor.document, sel.isEmpty ? undefined : sel, MAX_ATTACH_BYTES / 2));
+        add(edLabel, codeBlockFor(editor.document, sel.isEmpty ? undefined : sel, MAX_ATTACH_BYTES / 2));
       }
     }
+
     for (const uri of this.attachments) {
       if (editor && !skipEditor && this.includeEditor && uri.toString() === editor.document.uri.toString()) continue;
-      // an image the model can see: the bytes go as an image part, never as text in the prompt.
-      // the file name is only a hint — a screenshot saved without an extension is still an image
-      const image = await imageUrl(uri);
-      if (image) {
-        images.push(uri.toString());
-        labels.push(path.basename(uri.path || uri.fsPath));
-        continue;
-      }
+      const label = path.basename(uri.path || uri.fsPath) || uri.path;
+      if (await handleAttachment(uri, label)) continue;
       try {
         const doc = await vscode.workspace.openTextDocument(uri);
-        add(uri.path.split("/").pop() ?? uri.path, codeBlockFor(doc));
+        add(label, codeBlockFor(doc));
       } catch {
-        const bytes = await vscode.workspace.fs.readFile(uri).then((b) => Buffer.from(b).toString("utf8"), () => "");
-        if (bytes) add(uri.path.split("/").pop() ?? uri.path, `File: ${relPath(uri)}\n${fence(bytes)}`);
+        const bytes = await vscode.workspace.fs.readFile(uri).then((b) => b, () => undefined);
+        if (bytes && !isBinaryBytes(bytes)) {
+          const text = Buffer.from(bytes).toString("utf8");
+          if (text) add(label, `File: ${relPath(uri)}\n${fence(text)}`);
+        }
       }
     }
     return { block: parts.join("\n\n"), labels, images };
@@ -2136,6 +2548,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Webv
     clearTimeout(this.stateTimer);
     clearTimeout(this.updateStartupTimer);
     if (this.updateTimer) clearInterval(this.updateTimer);
+    for (const w of this.pdfRenderWaiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve({ pages: [], error: "disposed" });
+    }
+    this.pdfRenderWaiters.clear();
+    for (const w of this.imageNormalizeWaiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve(undefined);
+    }
+    this.imageNormalizeWaiters.clear();
     this.panel?.dispose();
     this.disposables.forEach((d) => d.dispose());
   }

@@ -5,7 +5,10 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { ToolDefinition } from "./api";
 import { truncateResult } from "./context";
+import { detectOfficeKind, extractOfficeDocument, formatUntrustedDocument, MAX_DOC_BYTES, sniffPdf, sniffSvg } from "./documents";
+import { sniffImage } from "./images";
 import { globToRegExp, isCommandAllowed, isExcludedPath, isSecretPath, PathError, resolveInWorkspace, Resolved, WorkspaceRoot } from "./pathGuard";
+import { extractPdfDocument } from "./pdf";
 
 const LIST_CAP = 400;
 const SEARCH_MATCH_CAP = 200;
@@ -66,6 +69,8 @@ export interface ToolHost {
   approve(req: ApprovalRequest): Promise<boolean>;
   /** show a diff and wait for Accept/Reject (or auto-accept) */
   reviewEdit(r: EditReview): Promise<boolean>;
+  /** inspect a workspace image file via VisionBridge and return transcribed text + visual details */
+  inspectImage?(absPath: string, display: string): Promise<string>;
   /** run sub-agents in parallel, each with its own context; resolves when every one has finished */
   spawnAgents?(agents: AgentSpec[], signal: AbortSignal): Promise<AgentResult[]>;
 }
@@ -92,7 +97,7 @@ export function toolDefinitions(trusted: boolean): ToolDefinition[] {
       path: { type: "string", description: "Directory relative to the workspace root, e.g. \"src\" (default: the root). Do not prefix the workspace folder's own name." },
       glob: { type: "string", description: "Optional glob filter, e.g. \"**/*.ts\" or \"src/**/*.{js,jsx}\"." },
     }),
-    fn("read_file", "Read a text file. Output lines are prefixed with their 1-based line number and a tab (the prefix is not part of the file). Large files are truncated; use start_line/end_line to page.", {
+    fn("read_file", "Read a file (text, code, PDF, DOCX/XLSX/PPTX documents, or raster images). Text/document lines are prefixed with their 1-based line number and a tab (the prefix is not part of the file). Large files are truncated; use start_line/end_line to page.", {
       path: { type: "string", description: "File path relative to the workspace root." },
       start_line: { type: "integer", description: "First line to read (1-based)." },
       end_line: { type: "integer", description: "Last line to read (inclusive)." },
@@ -231,10 +236,89 @@ async function listFiles(host: ToolHost, a: Record<string, unknown>): Promise<st
   return `${files.length} file(s) under ${base.display}:\n${shown.join("\n")}${more > 0 ? `\n… and ${more} more. Narrow the listing with path or glob.` : ""}`;
 }
 
+async function readHead(abs: string, len = 4096): Promise<Uint8Array> {
+  const fh = await fs.promises.open(abs, "r");
+  try {
+    const buf = Buffer.alloc(len);
+    const { bytesRead } = await fh.read(buf, 0, len, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
 async function readFile(host: ToolHost, a: Record<string, unknown>): Promise<string> {
   const r = await resolveInWorkspace(host.roots, str(a.path));
   await guardSecret(host, r, "read");
-  const text = await readText(r.abs);
+
+  let text: string | undefined;
+  const open = openDoc(r.abs);
+  if (!open) {
+    const st = await exists(r.abs);
+    if (!st) throw new ToolError(`File not found: ${r.display}`);
+    if (st.isDirectory()) throw new ToolError("This path is a directory; use list_files.");
+    const head = await readHead(r.abs);
+
+    // 1. Block SVG unconditionally for security
+    if (sniffSvg(r.display, head)) {
+      throw new ToolError("SVG files are blocked for security reasons.");
+    }
+
+    // 2. Raster images inside the workspace → inspect via VisionBridge instead of failing with "Binary file"
+    if (sniffImage(head)) {
+      if (host.inspectImage) return await host.inspectImage(r.abs, r.display);
+      throw new ToolError("Binary image file; visual inspection helper is unavailable in this mode.");
+    }
+
+    // 3. PDF documents
+    if (sniffPdf(head) || /\.pdf$/i.test(r.abs)) {
+      if (st.size > MAX_DOC_BYTES) {
+        throw new ToolError(`PDF is too large (${Math.round(st.size / (1024 * 1024))} MB; limit ${Math.round(MAX_DOC_BYTES / (1024 * 1024))} MB).`);
+      }
+      const bytes = await fs.promises.readFile(r.abs);
+      const res = await extractPdfDocument(bytes);
+      if (!res.ok) throw new ToolError(res.error ?? "Failed to read PDF.");
+      if (res.needsVisualFallback && (!res.text || res.text.replace(/--- Page \d+ ---|\[بدون متن قابل استخراج\]|\s+/g, "").length < 30)) {
+        throw new ToolError(
+          `PDF «${r.display}» appears to be scanned/image-only (${res.pages ?? "?"} pages) with no selectable text. Ask the user to attach it directly in the chat composer so Hooshi can render its pages visually.`,
+        );
+      }
+      text = formatUntrustedDocument({
+        name: r.display,
+        kind: "pdf",
+        pages: res.pages,
+        extractedPages: res.extractedPages,
+        truncated: res.truncated,
+        text: res.text ?? "",
+      });
+    } else {
+      // 4. Office documents (.docx / .xlsx / .pptx)
+      const office = detectOfficeKind(r.display, head);
+      if (office === "macro_office") {
+        throw new ToolError("Macro-enabled Office files (.docm/.xlsm/.pptm) are blocked for security reasons.");
+      }
+      if (office === "legacy_office") {
+        throw new ToolError("Legacy Office formats (.doc/.xls/.ppt) are not supported; convert to docx/xlsx/pptx or PDF.");
+      }
+      if (office) {
+        if (st.size > MAX_DOC_BYTES) {
+          throw new ToolError(`Document is too large (${Math.round(st.size / (1024 * 1024))} MB).`);
+        }
+        const bytes = await fs.promises.readFile(r.abs);
+        const res = extractOfficeDocument(bytes, office);
+        if (!res.ok) throw new ToolError(res.error ?? "Failed to read Office document.");
+        text = formatUntrustedDocument({
+          name: r.display,
+          kind: office,
+          pages: res.pages,
+          truncated: res.truncated,
+          text: res.text ?? "",
+        });
+      }
+    }
+  }
+
+  text ??= await readText(r.abs);
   const lines = text.split(/\r?\n/);
   const start = Math.max(1, int(a.start_line) ?? 1);
   const requestedEnd = int(a.end_line);

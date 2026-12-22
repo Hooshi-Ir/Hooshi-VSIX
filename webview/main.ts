@@ -25,6 +25,7 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { Marked } from "marked";
+import { getDocumentProxy } from "unpdf";
 import { PERMISSION_MODES, SLASH_COMMANDS } from "../src/protocol";
 import type { Effort, FromWebview, PermissionMode, ToWebview, UiMessage, UiState, UiSubagent, UiToolStep, UiUpdateInfo, UiUsage } from "../src/protocol";
 
@@ -107,22 +108,188 @@ function transferFiles(dt?: DataTransfer | null): File[] {
   return out;
 }
 
-const MAX_PASTE_BYTES = 10 * 1024 * 1024;
+const MAX_PASTE_BYTES = 20 * 1024 * 1024; // 20 MB for documents/images
+const IMAGE_COMPRESS_THRESHOLD = 1_400_000; // compress/resize images above ~1.4 MB
+const MAX_IMAGE_SIDE = 2048; // sharp for Persian/English OCR while safe for relay limits
+const MAX_IMAGE_SOURCE_DIM = 8192;
+const MAX_IMAGE_SOURCE_PIXELS = 32_000_000;
+const MAX_PDF_CANVAS_SIDE = 1500;
+const MAX_PDF_CANVAS_PIXELS = 3_000_000;
+
+function readFileAsBase64(f: Blob): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+    r.onerror = () => resolve("");
+    r.readAsDataURL(f);
+  });
+}
+
+function isRasterImageFile(f: File): boolean {
+  const mime = (f.type || "").toLowerCase();
+  if (mime.includes("svg")) return false;
+  if (mime.startsWith("image/")) return true;
+  return /\.(png|jpe?g|gif|webp|bmp|avif|tiff?)$/i.test(f.name || "");
+}
+
+/**
+ * Downscale/re-encode oversized or exotic raster images (e.g. 4K PNG, Windows BMP, TIFF, AVIF) to a clean,
+ * EXIF-stripped JPEG via Chromium canvas so every model & VisionBridge reads text inside screenshots reliably.
+ */
+async function normalizeImageFile(f: File): Promise<{ name: string; mime: string; data: string } | { error: string } | undefined> {
+  const mime = (f.type || "").toLowerCase();
+  const isNative = mime === "image/png" || mime === "image/jpeg" || mime === "image/webp" || mime === "image/gif";
+  const mustConvert = !isNative || /\.(bmp|avif|tiff?)$/i.test(f.name || "");
+  if (mime === "image/gif" && f.size <= IMAGE_COMPRESS_THRESHOLD) return undefined;
+  if (!mustConvert && f.size <= IMAGE_COMPRESS_THRESHOLD) return undefined;
+
+  let bmp: ImageBitmap | undefined;
+  try {
+    bmp = await createImageBitmap(f);
+    if (bmp.width <= 0 || bmp.height <= 0) return { error: `تصویر «${f.name || "پیوست"}» قابل خواندن نیست.` };
+    if (bmp.width > MAX_IMAGE_SOURCE_DIM || bmp.height > MAX_IMAGE_SOURCE_DIM || bmp.width * bmp.height > MAX_IMAGE_SOURCE_PIXELS) {
+      return { error: `ابعاد تصویر «${f.name || "پیوست"}» بیش از حد مجاز است و به دلایل امنیتی رد شد.` };
+    }
+    const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return undefined;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bmp, 0, 0, w, h);
+    const outMime = "image/jpeg";
+    const dataUrl = canvas.toDataURL(outMime, 0.88);
+    const data = dataUrl.replace(/^data:[^,]*,/, "");
+    const baseName = (f.name || `screenshot-${Date.now()}`).replace(/\.[^.]+$/, "");
+    return { name: `${baseName}.jpg`, mime: outMime, data };
+  } catch {
+    return mustConvert ? { error: `فرمت تصویر «${f.name || "پیوست"}» پشتیبانی نمی‌شود؛ لطفاً با فرمت PNG یا JPG ذخیره کنید.` } : undefined;
+  } finally {
+    bmp?.close();
+  }
+}
 
 async function sendFiles(files: File[]): Promise<void> {
   const out: { name: string; mime: string; data: string }[] = [];
   for (const [i, f] of files.entries()) {
-    if (f.size > MAX_PASTE_BYTES) continue;
-    const data = await new Promise<string>((resolve) => {
-      const r = new FileReader();
-      r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
-      r.onerror = () => resolve("");
-      r.readAsDataURL(f);
-    });
+    const mime = (f.type || "").toLowerCase();
+    if (mime.includes("svg") || /\.svgz?$/i.test(f.name || "")) {
+      send({ type: "fileRejected", reason: "فایل SVG به دلایل امنیتی پذیرفته نمی‌شود." });
+      continue;
+    }
+    if (f.size > MAX_PASTE_BYTES) {
+      send({ type: "fileRejected", reason: `حجم فایل «${f.name || "پیوست"}» بیشتر از سقف مجاز (${fa(Math.round(MAX_PASTE_BYTES / (1024 * 1024)))} مگابایت) است.` });
+      continue;
+    }
+    if (isRasterImageFile(f)) {
+      const normalized = await normalizeImageFile(f);
+      if (normalized && "error" in normalized) {
+        send({ type: "fileRejected", reason: normalized.error });
+        continue;
+      }
+      if (normalized) {
+        out.push(normalized);
+        continue;
+      }
+    }
+    const data = await readFileAsBase64(f);
     const ext = (f.type.split("/")[1] ?? "png").replace("jpeg", "jpg").replace(/[^a-z0-9]/gi, "");
     if (data) out.push({ name: f.name || `screenshot-${Date.now()}-${i}.${ext}`, mime: f.type, data });
   }
   if (out.length) send({ type: "pasteFiles", files: out });
+}
+
+/** Extract file/workspace URIs dropped from VS Code Explorer (`text/uri-list`). */
+function transferUris(dt?: DataTransfer | null): string[] {
+  if (!dt) return [];
+  const raw = dt.getData("text/uri-list") || dt.getData("ResourceURLs") || "";
+  if (!raw) return [];
+  return raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#") && /^(?:file|vscode-remote):/i.test(l));
+}
+
+/** Safely render up to `maxPages` pages of a scanned PDF to compressed JPEG images on an offscreen canvas. */
+async function renderPdfPagesToJpeg(requestId: string, base64Data: string, maxPages: number): Promise<void> {
+  let proxy: Awaited<ReturnType<typeof getDocumentProxy>> | undefined;
+  try {
+    const bin = atob(base64Data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    proxy = await getDocumentProxy(bytes, {
+      useSystemFonts: false,
+      disableFontFace: true,
+      verbosity: 0,
+    });
+    const limit = Math.min(Math.max(1, maxPages), 10, proxy.numPages);
+    const pages: { page: number; dataUrl: string }[] = [];
+    for (let p = 1; p <= limit; p++) {
+      const page = await proxy.getPage(p);
+      try {
+        const baseVp = page.getViewport({ scale: 1 });
+        let scale = Math.min(1.6, MAX_PDF_CANVAS_SIDE / Math.max(1, baseVp.width, baseVp.height));
+        const pixels = baseVp.width * scale * (baseVp.height * scale);
+        if (pixels > MAX_PDF_CANVAS_PIXELS) {
+          scale *= Math.sqrt(MAX_PDF_CANVAS_PIXELS / pixels);
+        }
+        const vp = page.getViewport({ scale: Math.max(0.25, scale) });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) continue;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+        pages.push({ page: p, dataUrl: canvas.toDataURL("image/jpeg", 0.85) });
+      } finally {
+        page.cleanup();
+      }
+    }
+    send({ type: "pdfRendered", requestId, pages });
+  } catch (err) {
+    send({ type: "pdfRendered", requestId, pages: [], error: (err as Error)?.message ?? "PDF render failed" });
+  } finally {
+    const p = proxy as { destroy?: () => Promise<void>; cleanup?: () => Promise<void> } | undefined;
+    if (p?.destroy) await p.destroy().catch(() => undefined);
+    else if (p?.cleanup) await p.cleanup().catch(() => undefined);
+  }
+}
+
+/** Normalize an oversized or exotic raster image read from disk by the extension host. */
+async function normalizeHostImage(requestId: string, name: string, mime: string, base64Data: string): Promise<void> {
+  try {
+    const bin = atob(base64Data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const file = new File([bytes], name, { type: mime });
+    const res = await normalizeImageFile(file);
+    if (res && "data" in res) {
+      send({ type: "imageNormalized", requestId, dataUrl: `data:${res.mime};base64,${res.data}` });
+    } else {
+      send({ type: "imageNormalized", requestId, error: res && "error" in res ? res.error : undefined });
+    }
+  } catch (err) {
+    send({ type: "imageNormalized", requestId, error: (err as Error)?.message });
+  }
+}
+
+let toastTimer: number | undefined;
+function showToast(level: "info" | "warn" | "error", text: string): void {
+  const existing = document.getElementById("hooshi-toast");
+  existing?.remove();
+  clearTimeout(toastTimer);
+  const el = h("div", { id: "hooshi-toast", class: `toast toast-${level}`, dir: "rtl" }, h("span", {}, text));
+  const x = h("button", { class: "toast-x", title: "بستن" }, "✕");
+  x.onclick = () => el.remove();
+  el.append(x);
+  (document.querySelector(".chat") ?? app).append(el);
+  toastTimer = window.setTimeout(() => el.remove(), 7500);
 }
 
 // ------------------------------------------------------------------ state
@@ -184,6 +351,15 @@ window.addEventListener("message", (e: MessageEvent<ToWebview>) => {
     case "usage":
       usage = { data: m.data, error: m.error };
       if (showUsage) render();
+      break;
+    case "renderPdf":
+      void renderPdfPagesToJpeg(m.requestId, m.data, m.maxPages);
+      break;
+    case "normalizeImage":
+      void normalizeHostImage(m.requestId, m.name, m.mime, m.data);
+      break;
+    case "toast":
+      showToast(m.level, m.text);
       break;
   }
 });
@@ -1652,7 +1828,8 @@ function buildComposer(): HTMLElement {
   const menuBox = h("div", { id: "menu" });
   const box = h("div", { class: "composer-box" }, chipBox, ta, bar);
   box.ondragover = (e) => {
-    if (e.dataTransfer?.types.includes("Files")) {
+    const types = e.dataTransfer?.types ?? [];
+    if (types.includes("Files") || types.includes("text/uri-list") || types.includes("ResourceURLs")) {
       e.preventDefault();
       box.classList.add("drag-over");
     }
@@ -1661,9 +1838,16 @@ function buildComposer(): HTMLElement {
   box.ondrop = (e) => {
     box.classList.remove("drag-over");
     const files = transferFiles(e.dataTransfer);
-    if (!files.length) return;
-    e.preventDefault();
-    void sendFiles(files);
+    if (files.length) {
+      e.preventDefault();
+      void sendFiles(files);
+      return;
+    }
+    const uris = transferUris(e.dataTransfer);
+    if (uris.length) {
+      e.preventDefault();
+      send({ type: "attachUris", uris });
+    }
   };
   const wrap = h("div", { class: "composer" }, slashBox, menuBox, box);
   composerUi = { wrap, box, modelDot, modelName, modelSub, modePill, agentsPill, agentsPillCount, modeLabel, action, chipBox, slashBox, menuBox };
@@ -1952,8 +2136,10 @@ function renderChips(): void {
     chip.onclick = () => send({ type: "toggleEditor" });
     items.push(chip);
   }
+  const KIND_BADGE: Record<string, string> = { pdf: "PDF", docx: "DOCX", xlsx: "XLSX", pptx: "PPTX", image: "IMG" };
   s.attachments.forEach((a, i) => {
-    const chip = h("span", { class: "chip on", dir: "ltr", title: a.path }, icon("file", "ic chip-ic"), h("span", {}, a.label));
+    const badge = a.kind && KIND_BADGE[a.kind] ? h("span", { class: `chip-badge chip-badge-${a.kind}` }, KIND_BADGE[a.kind]) : undefined;
+    const chip = h("span", { class: "chip on", dir: "ltr", title: a.path }, icon("file", "ic chip-ic"), badge, h("span", {}, a.label));
     const x = h("button", { class: "chip-x", title: "حذف پیوست" }, "✕");
     x.onclick = () => send({ type: "removeAttachment", index: i });
     chip.append(x);
@@ -2016,15 +2202,17 @@ function submit(): void {
   const ta = document.querySelector<HTMLTextAreaElement>("#input");
   if (!ta || !state || state.busy) return;
   const text = ta.value.trim();
-  if (!text) return;
+  if (!text && !state.attachments.length) return;
   ta.value = "";
   saveDraft();
   autosize(ta);
   renderSlashMenu(ta);
   focusComposer = true;
-  const slash = text.match(/^\/([a-z]+)(?:\s+([\s\S]*))?$/i);
-  const cmd = slash && SLASH_COMMANDS.find((c) => c.name.toLowerCase() === slash[1].toLowerCase());
-  if (cmd) return runSlash(cmd.name, (slash![2] ?? "").trim());
+  if (text) {
+    const slash = text.match(/^\/([a-z]+)(?:\s+([\s\S]*))?$/i);
+    const cmd = slash && SLASH_COMMANDS.find((c) => c.name.toLowerCase() === slash[1].toLowerCase());
+    if (cmd) return runSlash(cmd.name, (slash![2] ?? "").trim());
+  }
   send({ type: "send", text });
 }
 

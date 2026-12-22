@@ -2,7 +2,7 @@
   "name": "hooshi-ai",
   "displayName": "Hooshi — هوشی",
   "description": "دستیار کدنویسی هوشی: عامل (agent) با دسترسی کامل به پروژه، چت با Claude، GPT و Gemini داخل VS Code؛ با اشتراک هوشی یا کلید API.",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "publisher": "hooshi",
   "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
@@ -524,7 +524,8 @@
     "highlight.js": "^11.12.0",
     "marked": "^18.4.0",
     "ovsx": "^1.1.1",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "unpdf": "^3.1.0"
   },
   "capabilities": {
     "untrustedWorkspaces": {

@@ -1215,3 +1215,50 @@ textarea::placeholder { color: var(--fg-subtle); }
     animation: none !important;
   }
 }
+
+/* ---- attachment badges & toast banner (v1.0.4) ---------------------------------- */
+.chip-badge {
+  font-size: 0.72em;
+  font-weight: 800;
+  padding: 0 5px;
+  border-radius: 5px;
+  letter-spacing: 0.02em;
+  background: rgba(244, 63, 94, 0.2);
+  color: var(--brand-light);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+}
+.chip-badge-image { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; border-color: rgba(52, 211, 153, 0.35); }
+.chip-badge-docx { background: rgba(59, 130, 246, 0.18); color: #93c5fd; border-color: rgba(59, 130, 246, 0.38); }
+.chip-badge-xlsx { background: rgba(34, 197, 94, 0.18); color: #86efac; border-color: rgba(34, 197, 94, 0.38); }
+.chip-badge-pptx { background: rgba(249, 115, 22, 0.18); color: #fdba74; border-color: rgba(249, 115, 22, 0.38); }
+
+.toast {
+  position: absolute;
+  bottom: 84px;
+  inset-inline: 12px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 0.88em;
+  line-height: 1.6;
+  background: rgba(21, 21, 32, 0.96);
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  color: #fef3c7;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+}
+.toast-error { border-color: rgba(251, 113, 133, 0.55); color: #ffe4e8; }
+.toast-info { border-color: rgba(147, 197, 253, 0.45); color: #e0f2fe; }
+.toast-x {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  opacity: 0.75;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.toast-x:hover { opacity: 1; background: rgba(255, 255, 255, 0.08); }

@@ -133,7 +133,7 @@ export interface UiState {
   conversationId: string;
   messages: UiMessage[];
   busy: boolean;
-  attachments: { label: string; path: string }[];
+  attachments: { label: string; path: string; kind?: "image" | "pdf" | "docx" | "xlsx" | "pptx" | "file" }[];
   includeEditor: boolean;
   editorLabel?: string;
   history: { id: string; title: string; updatedAt: number }[];
@@ -193,7 +193,10 @@ export type ToWebview =
   | { type: "prefill"; text: string }
   | { type: "showHistory" }
   | { type: "showUsage" }
-  | { type: "usage"; data?: UiUsage; error?: string };
+  | { type: "usage"; data?: UiUsage; error?: string }
+  | { type: "renderPdf"; requestId: string; name: string; data: string; maxPages: number }
+  | { type: "normalizeImage"; requestId: string; name: string; mime: string; data: string }
+  | { type: "toast"; level: "info" | "warn" | "error"; text: string };
 
 export type FromWebview =
   | { type: "ready" }
@@ -221,7 +224,11 @@ export type FromWebview =
   | { type: "setPermissionMode"; mode: PermissionMode }
   | { type: "executePlan"; mode: PermissionMode }
   | { type: "attachFromDisk" }
+  | { type: "attachUris"; uris: string[] }
   | { type: "pasteFiles"; files: { name: string; mime: string; data: string }[] }
+  | { type: "pdfRendered"; requestId: string; pages: { page: number; dataUrl: string }[]; error?: string }
+  | { type: "imageNormalized"; requestId: string; dataUrl?: string; error?: string }
+  | { type: "fileRejected"; reason: string }
   | { type: "agentFix"; fix: "openFolder" | "enableAgent" | "pickModel" }
   | { type: "compact"; focus?: string }
   | { type: "slash"; name: string; arg: string }
