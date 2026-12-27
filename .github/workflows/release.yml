@@ -1,0 +1,227 @@
+name: Release Extension
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "تگ نسخه برای انتشار یا تلاش مجدد (مثلاً v1.0.4)"
+        required: true
+        type: string
+      prerelease:
+        description: "انتشار به‌عنوان نسخهٔ آزمایشی (Pre-release)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Package VSIX
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      vsix: ${{ steps.meta.outputs.vsix }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify version & extract CHANGELOG notes
+        id: meta
+        env:
+          RAW_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          EVENT_PRERELEASE: ${{ github.event.release.prerelease || inputs.prerelease || false }}
+        run: |
+          node scripts/extract-changelog.mjs \
+            --tag "$RAW_TAG" \
+            --out RELEASE_NOTES.md \
+            --github-output "$GITHUB_OUTPUT"
+          if [ "$EVENT_PRERELEASE" = "true" ]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Package VSIX
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VSIX: ${{ steps.meta.outputs.vsix }}
+        run: |
+          npx --no-install vsce package --no-dependencies --githubBranch "$TAG" -o "$VSIX"
+          node -e '
+            const fs = require("node:fs");
+            const f = process.env.VSIX;
+            const buf = fs.readFileSync(f);
+            if (buf.length < 1024 || buf[0] !== 0x50 || buf[1] !== 0x4b || buf[2] !== 0x03 || buf[3] !== 0x04) {
+              throw new Error(`Invalid VSIX archive generated: ${f}`);
+            }
+            console.log(`✅ Packaged ${f} (${(buf.length / 1024).toFixed(1)} KB)`);
+          '
+
+      - name: Upload VSIX & release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hooshi-vsix-${{ steps.meta.outputs.version }}
+          path: |
+            ${{ steps.meta.outputs.vsix }}
+            RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 30
+
+  github-release:
+    name: Attach VSIX to GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hooshi-vsix-${{ needs.build.outputs.version }}
+          path: artifacts
+
+      - name: Upload VSIX asset & ensure release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VSIX: ${{ needs.build.outputs.vsix }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "artifacts/$VSIX" --clobber
+            EXISTING_BODY="$(gh release view "$TAG" --json body --jq '.body // ""' | tr -d '[:space:]')"
+            if [ -z "$EXISTING_BODY" ]; then
+              gh release edit "$TAG" --notes-file artifacts/RELEASE_NOTES.md
+            fi
+            echo "✅ Attached $VSIX to GitHub Release $TAG"
+          else
+            CREATE_ARGS=("$TAG" "artifacts/$VSIX" --title "$TAG" --notes-file artifacts/RELEASE_NOTES.md)
+            if [ "$PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+            echo "✅ Created GitHub Release $TAG with $VSIX"
+          fi
+
+  vscode-marketplace:
+    name: Publish to VS Code Marketplace
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.tag }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install CLI tooling
+        run: npm ci --ignore-scripts
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hooshi-vsix-${{ needs.build.outputs.version }}
+          path: artifacts
+
+      - name: Publish to Visual Studio Marketplace
+        env:
+          VSIX: ${{ needs.build.outputs.vsix }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          EXTRA_ARGS=(--skip-duplicate)
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA_ARGS+=(--pre-release)
+          fi
+
+          if [ -n "${VSCE_PAT:-}" ]; then
+            echo "Publishing $VSIX to VS Code Marketplace using VSCE_PAT..."
+            npx --no-install vsce publish --packagePath "artifacts/$VSIX" --pat "$VSCE_PAT" "${EXTRA_ARGS[@]}"
+          else
+            echo "Publishing $VSIX to VS Code Marketplace using Trusted Publishing (OIDC)..."
+            npx --no-install vsce publish --packagePath "artifacts/$VSIX" --oidc "${EXTRA_ARGS[@]}"
+          fi
+
+  open-vsx:
+    name: Publish to Open VSX
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.tag }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install CLI tooling
+        run: npm ci --ignore-scripts
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hooshi-vsix-${{ needs.build.outputs.version }}
+          path: artifacts
+
+      - name: Publish to Open VSX Registry
+        env:
+          VSIX: ${{ needs.build.outputs.vsix }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "${OVSX_PAT:-}" ]; then
+            echo "::error::Secret OVSX_PAT is not configured. Add it in GitHub Repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          EXTRA_ARGS=(--skip-duplicate)
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA_ARGS+=(--pre-release)
+          fi
+
+          npx --no-install ovsx publish "artifacts/$VSIX" "${EXTRA_ARGS[@]}"
